@@ -376,13 +376,13 @@ func normalizeHost(name string) string {
 }
 
 func hostname(name string) (string, error) {
-	name = normalizeHost(name)
+	name, isWildcard := strings.CutPrefix(normalizeHost(name), "*.")
 	if len(name) > 253 || net.ParseIP(name) != nil {
 		return "", errors.New("expected a hostname")
 	}
 	labels := strings.Split(name, ".")
-	if len(labels) < 2 {
-		return "", errors.New("expected a hostname with a domain part, e.g. myip.com (bypassing a whole top-level domain is not supported)")
+	if len(labels) < 2 && !isWildcard {
+		return "", errors.New("expected a hostname with a domain part, e.g. myip.com; write *.ch to bypass a whole top-level domain")
 	}
 	for _, label := range labels {
 		if !hostLabel.MatchString(label) {
@@ -414,7 +414,7 @@ func add(path, name string) error {
 // remove normalises but does not validate: an entry an older version accepted,
 // or one added by hand, must still be removable through the CLI.
 func remove(path, name string) error {
-	name = normalizeHost(name)
+	name = strings.TrimPrefix(normalizeHost(name), "*.")
 	l, err := openList(path)
 	if err != nil {
 		return err
@@ -435,6 +435,9 @@ func remove(path, name string) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == backgroundJobArgument {
+		os.Exit(runBackgroundJob(os.Args[2:]))
+	}
 	if err := rootCommand().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

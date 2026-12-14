@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/xml"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJobArguments(t *testing.T) {
@@ -28,7 +30,8 @@ func TestJobArguments(t *testing.T) {
 	}
 	argv := runArguments("/bin/sing-box", profile, addr)
 	const logFile = "/var/log/wgsplit.501.log"
-	decoder := xml.NewDecoder(strings.NewReader(string(jobPlist("test.job", argv, logFile))))
+	plist := string(jobPlist("test.job", append([]string{"/bin/wgsplit", backgroundJobArgument}, argv...), logFile))
+	decoder := xml.NewDecoder(strings.NewReader(plist))
 	var values []string
 	for {
 		token, err := decoder.Token()
@@ -47,14 +50,23 @@ func TestJobArguments(t *testing.T) {
 		}
 	}
 	script := argv[2]
-	want := []string{"test.job", "/bin/bash", "-c", script, "wgsplit", "/bin/sing-box", profile, "172.19.0.1", "172.19.0.2", logFile, logFile}
+	want := []string{"test.job", "/bin/wgsplit", backgroundJobArgument, "/bin/bash", "-c", script, "wgsplit", "/bin/sing-box", profile, "172.19.0.1", "172.19.0.2", logFile, logFile}
 	if !slices.Equal(values, want) {
 		t.Fatalf("unexpected plist strings %q", values)
+	}
+	if !strings.Contains(plist, "<key>ExitTimeOut</key><integer>20</integer>") {
+		t.Fatalf("missing collector shutdown budget in plist: %s", plist)
 	}
 }
 
 // Exercise the same bash and fd inheritance as launchd without changing host DNS.
 func TestRunWithTemporaryDNS(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testRunWithTemporaryDNS(t, false) })
+	t.Run("captured", func(t *testing.T) { testRunWithTemporaryDNS(t, true) })
+}
+
+func testRunWithTemporaryDNS(t *testing.T, isCaptured bool) {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("DNS_TEST_DIR", dir)
 	scutil := filepath.Join(dir, "scutil")
@@ -120,11 +132,20 @@ esac
 	}
 	args[2] = strings.NewReplacer("/usr/sbin/scutil", scutil, "/sbin/route", route, "/sbin/ifconfig", ifconfig).Replace(args[2])
 	t.Setenv("DNS_TEST_FOREIGN_ROUTE", "")
-	if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+	if isCaptured {
+		var out, stderr bytes.Buffer
+		if code, err := captureBackgroundLogs(args, nil, time.Second, &out, &stderr); err != nil || code != 0 {
+			t.Fatalf("capture: exit %d, %v, stdout: %s, stderr: %s", code, err, &out, &stderr)
+		}
+	} else if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
 		t.Fatalf("launch: %v: %s", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "released")); err != nil {
 		t.Fatal(err)
+	}
+	// The launcher's route check below runs the same way with or without capture.
+	if isCaptured {
+		return
 	}
 
 	t.Run("DNS route stays on another VPN", func(t *testing.T) {
@@ -234,6 +255,39 @@ func TestTunSubnetOverlap(t *testing.T) {
 			err = validateTunIPv4Prefix(prefix, []net.Addr{network})
 			if (err != nil) != tc.overlaps {
 				t.Fatalf("got %v, want overlap %v", err, tc.overlaps)
+			}
+		})
+	}
+}
+
+func TestBackgroundTunnelReadiness(t *testing.T) {
+	const collectorPID = "41"
+	const tunnelKey = "State:/Network/Service/wgsplit-42/DNS"
+	unrelated := process{pid: "88", parentPID: "87"}
+	tunnel := process{pid: "42", parentPID: collectorPID}
+	for _, tc := range []struct {
+		name      string
+		processes []process
+		hasDNS    bool
+		wantKey   string
+		isReady   bool
+	}{
+		{name: "use the child PID", processes: []process{unrelated, tunnel}, hasDNS: true, wantKey: tunnelKey, isReady: true},
+		{name: "child without its DNS key", processes: []process{unrelated, tunnel}, wantKey: tunnelKey},
+		{name: "unrelated tunnel only", processes: []process{unrelated}, hasDNS: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes []string
+			isReady := isBackgroundTunnelReady(collectorPID, tc.processes, func(key string) bool {
+				probes = append(probes, key)
+				return tc.hasDNS
+			})
+			var wantProbes []string
+			if tc.wantKey != "" {
+				wantProbes = []string{tc.wantKey}
+			}
+			if isReady != tc.isReady || !slices.Equal(probes, wantProbes) {
+				t.Fatalf("ready = %v, probes = %q, want %v and %q", isReady, probes, tc.isReady, wantProbes)
 			}
 		})
 	}

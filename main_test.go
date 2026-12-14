@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -124,6 +125,55 @@ func TestHostnameRejectsSingleLabel(t *testing.T) {
 	}
 	if got, err := hostname("MyIP.com."); err != nil || got != "myip.com" {
 		t.Fatalf("got (%q, %v)", got, err)
+	}
+}
+
+// Every entry is already a domain_suffix, so a leading "*." only spells that
+// out. It is the one way to bypass a whole top-level domain, which a bare
+// single label could do by accident.
+func TestHostnameWildcard(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{name: "*.ch", want: "ch"},
+		{name: "*.CH.", want: "ch"},
+		{name: "*.example.org", want: "example.org"},
+		{name: "*"},
+		{name: "*."},
+		{name: "*.*.ch"},
+		{name: "foo.*.ch"},
+		{name: "*ch"},
+		{name: "*.1.2.3.4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := hostname(tc.name)
+			if tc.want == "" && err == nil {
+				t.Fatalf("accepted as %q", got)
+			}
+			if tc.want != "" && (err != nil || got != tc.want) {
+				t.Fatalf("got (%q, %v), want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWildcardRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "direct-domains.json")
+	if err := add(path, "*.ch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(path, "*.ch"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readList(path)
+	if err != nil || len(got.Rules) != 1 || !slices.Equal(got.Rules[0].Domains, []string{"ch"}) {
+		t.Fatalf("after add: %+v, %v", got, err)
+	}
+	if err := remove(path, "*.CH"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readList(path); err != nil || len(got.Rules) != 0 {
+		t.Fatalf("after remove: %+v, %v", got, err)
 	}
 }
 

@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type process struct{ pid, config string }
+type process struct{ pid, parentPID, config string }
 
 // ps flattens argv. Only attribute a profile for the unambiguous single-config
 // run form or one with wgsplit's own LAN configuration.
@@ -46,14 +46,14 @@ func runningConfig(argv string) (configPath string, isRun bool) {
 }
 
 func singboxProcesses() ([]process, error) {
-	snapshot, err := exec.Command("/bin/ps", "-axww", "-o", "pid=,stat=,comm=").Output()
+	snapshot, err := exec.Command("/bin/ps", "-axww", "-o", "pid=,ppid=,stat=,comm=").Output()
 	if err != nil {
 		return nil, fmt.Errorf("list processes: %w", err)
 	}
 	var found []process
 	for _, line := range strings.Split(string(snapshot), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 3 || strings.Contains(fields[1], "Z") || filepath.Base(fields[len(fields)-1]) != "sing-box" {
+		if len(fields) < 4 || strings.Contains(fields[2], "Z") || filepath.Base(fields[len(fields)-1]) != "sing-box" {
 			continue
 		}
 		pid := fields[0]
@@ -69,7 +69,7 @@ func singboxProcesses() ([]process, error) {
 		if !isRun {
 			continue
 		}
-		found = append(found, process{pid: pid, config: path})
+		found = append(found, process{pid: pid, parentPID: fields[1], config: path})
 	}
 	return found, nil
 }
