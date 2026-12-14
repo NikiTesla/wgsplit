@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,7 +22,11 @@ const (
 	logRecordPrefix = "wgsplit-log-v1\t"
 	logHistoryLines = 100
 	logPollInterval = 200 * time.Millisecond
+	// Enough already-consumed bytes to tell a regrown file from the one being followed.
+	logContinuityBytes = 64
 )
+
+var errLogDiscontinuity = errors.New("log was removed, replaced, or truncated; rerun wgsplit logs")
 
 func logsCommand(path string) *cobra.Command {
 	var since time.Duration
@@ -36,12 +41,11 @@ func logsCommand(path string) *cobra.Command {
 				}
 				cutoff = time.Now().Add(-since)
 			}
-			ctx := cmd.Context()
-			if shouldFollow {
-				var cancel context.CancelFunc
-				ctx, cancel = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-				defer cancel()
-			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			// A write blocked on a stalled reader never observes ctx. Restoring the
+			// default handling lets a repeated signal still end the viewer.
+			context.AfterFunc(ctx, stop)
 			err := readLogs(ctx, path, cutoff, shouldFollow, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 				return nil
@@ -91,8 +95,13 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 
 	var offset int64
 	var partial string
+	var consumedTail []byte
 	if !isMissing {
 		offset = info.Size()
+		consumedTail = make([]byte, min(offset, logContinuityBytes))
+		if _, err := file.ReadAt(consumedTail, offset-int64(len(consumedTail))); err != nil {
+			return fmt.Errorf("read log snapshot end: %w", err)
+		}
 		partial, err = readLogHistory(ctx, file, offset, cutoff, out, stderr)
 		if err != nil {
 			return fmt.Errorf("read history: %w", err)
@@ -111,7 +120,12 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 			return fmt.Errorf("follow log: %w", err)
 		}
 		line, err := reader.ReadString('\n')
+		if len(line) > 0 && !isLogContinuous(file, offset, consumedTail) {
+			return errLogDiscontinuity
+		}
 		offset += int64(len(line))
+		consumedTail = append(consumedTail, line...)
+		consumedTail = consumedTail[max(0, len(consumedTail)-logContinuityBytes):]
 		if err == nil {
 			if len(pending) > 0 {
 				line = string(append(pending, line...))
@@ -129,7 +143,7 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 
 		current, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) || (err == nil && (!os.SameFile(info, current) || current.Size() < offset)) {
-			return errors.New("log was removed, replaced, or truncated; rerun wgsplit logs")
+			return errLogDiscontinuity
 		}
 		if err != nil {
 			return fmt.Errorf("check live log: %w", err)
@@ -140,6 +154,14 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 		case <-ticker.C:
 		}
 	}
+}
+
+// A file truncated and regrown past offset between polls passes a size check,
+// so the bytes just before offset must still be the ones already consumed.
+func isLogContinuous(file io.ReaderAt, offset int64, consumedTail []byte) bool {
+	current := make([]byte, len(consumedTail))
+	n, _ := file.ReadAt(current, offset-int64(len(consumedTail)))
+	return n == len(current) && bytes.Equal(current, consumedTail)
 }
 
 func readLogHistory(ctx context.Context, file io.ReaderAt, end int64, cutoff time.Time, out, stderr io.Writer) (string, error) {

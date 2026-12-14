@@ -177,6 +177,35 @@ func TestWildcardRoundTrip(t *testing.T) {
 	}
 }
 
+// A hand-written "*.ch" entry must stay removable by its own spelling even when
+// the "ch" suffix that the wildcard normally stands for is also present.
+func TestRemovePrefersExactWildcardEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "direct-domains.json")
+	if err := writeJSON(path, bypassList{3, []rule{{[]string{"*.ch", "ch"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]string{{"ch"}, nil} {
+		name := "*.ch"
+		if want == nil {
+			name = "ch"
+		}
+		if err := remove(path, name); err != nil {
+			t.Fatalf("remove %q: %v", name, err)
+		}
+		got, err := readList(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var domains []string
+		if len(got.Rules) > 0 {
+			domains = got.Rules[0].Domains
+		}
+		if !slices.Equal(domains, want) {
+			t.Fatalf("after removing %q: %q, want %q", name, domains, want)
+		}
+	}
+}
+
 // Older rule-set source versions are valid sing-box input, so they are read and
 // normalised rather than rejected.
 func TestReadListAcceptsOlderVersions(t *testing.T) {

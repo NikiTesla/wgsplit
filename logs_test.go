@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -172,7 +174,7 @@ func TestFollowLogs(t *testing.T) {
 }
 
 func TestFollowLogDiscontinuity(t *testing.T) {
-	for _, change := range []string{"remove", "replace", "truncate"} {
+	for _, change := range []string{"remove", "replace", "truncate", "truncate and regrow"} {
 		t.Run(change, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.log")
 			if err := os.WriteFile(path, []byte("history\n"), 0600); err != nil {
@@ -197,11 +199,87 @@ func TestFollowLogDiscontinuity(t *testing.T) {
 					if err := os.Truncate(path, 0); err != nil {
 						return 0, fmt.Errorf("truncate fixture: %w", err)
 					}
+				case "truncate and regrow":
+					// Growing past the follower's offset before it polls hides the truncation from a size check.
+					if err := os.WriteFile(path, []byte("unrelated replacement\nnew\n"), 0600); err != nil {
+						return 0, fmt.Errorf("regrow fixture: %w", err)
+					}
 				}
 				return len(p), nil
 			})
 			if err := readLogs(ctx, path, time.Time{}, true, out, io.Discard); err == nil || !strings.Contains(err.Error(), "rerun wgsplit logs") {
 				t.Fatalf("discontinuity error = %v", err)
+			}
+		})
+	}
+}
+
+// A viewer stalled on a full stdout pipe cannot observe cancellation until the
+// write returns, so each case runs the command in a child process.
+func TestLogsCommandSignals(t *testing.T) {
+	if path := os.Getenv("WGSPLIT_LOGS_HELPER"); path != "" {
+		cmd := logsCommand(path)
+		cmd.SetArgs(strings.Fields(os.Getenv("WGSPLIT_LOGS_ARGS")))
+		if err := cmd.Execute(); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	var history strings.Builder
+	for i := range 20000 {
+		fmt.Fprintf(&history, "%s%s\tline %d\n", logRecordPrefix, time.Now().UTC().Format(time.RFC3339Nano), i)
+	}
+	if err := os.WriteFile(path, []byte(history.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		args        string
+		signals     []syscall.Signal
+		shouldDrain bool
+		isSignaled  bool
+	}{
+		{name: "one-shot scan exits successfully", args: "--since 1h", signals: []syscall.Signal{syscall.SIGINT}, shouldDrain: true},
+		{name: "repeated signal ends a stalled follower", args: "-f --since 1h", signals: []syscall.Signal{syscall.SIGTERM, syscall.SIGTERM}, isSignaled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viewer := exec.Command(os.Args[0], "-test.run=^TestLogsCommandSignals$")
+			viewer.Env = append(os.Environ(), "WGSPLIT_LOGS_HELPER="+path, "WGSPLIT_LOGS_ARGS="+tc.args)
+			stdout, err := viewer.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := viewer.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// The first byte proves the viewer is writing; the pause lets it fill the pipe.
+			if _, err := stdout.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			for _, sig := range tc.signals {
+				time.Sleep(200 * time.Millisecond)
+				if err := viewer.Process.Signal(sig); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.shouldDrain {
+				go func() { _, _ = io.Copy(io.Discard, stdout) }()
+			}
+			exited := make(chan error, 1)
+			go func() { exited <- viewer.Wait() }()
+			select {
+			case err := <-exited:
+				var exit *exec.ExitError
+				isSignaled := errors.As(err, &exit) && exit.Sys().(syscall.WaitStatus).Signaled()
+				if isSignaled != tc.isSignaled || (!tc.isSignaled && err != nil) {
+					t.Fatalf("viewer exited with %v, want signaled = %v", err, tc.isSignaled)
+				}
+			case <-time.After(5 * time.Second):
+				_ = viewer.Process.Kill()
+				<-exited
+				t.Fatal("viewer did not exit after the signals")
 			}
 		})
 	}

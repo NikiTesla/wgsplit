@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"io"
 	"net"
@@ -92,7 +93,7 @@ touch "$DNS_TEST_DIR/released"
 test "$#" = 3 && test "$1" = run && test "$2" = -c && test "$3" = 'a b.json' &&
 test -p /dev/fd/9 && test ! -s "$DNS_TEST_DIR/commands" || exit 1
 touch "$DNS_TEST_DIR/route-ready"
-if [ "$DNS_TEST_FOREIGN_ROUTE" = 1 ]; then exec /bin/sleep 15; fi
+if [ "$DNS_TEST_FOREIGN_ROUTE" = 1 ]; then exec /bin/sleep 600; fi
 for i in {1..30}; do
     grep -Fqx "d.add ServerAddresses * 198.18.0.2" "$DNS_TEST_DIR/commands" 2>/dev/null &&
     grep -Fqx "add State:/Network/Service/wgsplit-$$/DNS temporary" "$DNS_TEST_DIR/commands" 2>/dev/null && exit 0
@@ -152,8 +153,14 @@ esac
 		dir := t.TempDir()
 		t.Setenv("DNS_TEST_DIR", dir)
 		t.Setenv("DNS_TEST_FOREIGN_ROUTE", "1")
-		out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "DNS route to 198.18.0.2 uses utun8") {
+		// The fake tunnel only ends when the launcher gives up on the route, so a
+		// slow machine cannot make it exit cleanly first. The watchdog bounds a hang.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		launch := exec.CommandContext(ctx, args[0], args[1:]...)
+		launch.WaitDelay = time.Second
+		out, err := launch.CombinedOutput()
+		if err == nil || ctx.Err() != nil || !strings.Contains(string(out), "DNS route to 198.18.0.2 uses utun8") {
 			t.Fatalf("expected route failure, got %v: %s", err, out)
 		}
 		commands, err := os.ReadFile(filepath.Join(dir, "commands"))

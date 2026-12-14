@@ -414,13 +414,18 @@ func add(path, name string) error {
 // remove normalises but does not validate: an entry an older version accepted,
 // or one added by hand, must still be removable through the CLI.
 func remove(path, name string) error {
-	name = strings.TrimPrefix(normalizeHost(name), "*.")
+	name = normalizeHost(name)
 	l, err := openList(path)
 	if err != nil {
 		return err
 	}
 	if len(l.Rules) == 0 {
 		return fmt.Errorf("%s has no explicit bypass entry", name)
+	}
+	// add stores "*.ch" as "ch", so fall back to that suffix unless the
+	// wildcard spelling itself was written into the list by hand.
+	if !slices.ContainsFunc(l.Rules[0].Domains, func(d string) bool { return sameHost(d, name) }) {
+		name = strings.TrimPrefix(name, "*.")
 	}
 	before := len(l.Rules[0].Domains)
 	domains := slices.DeleteFunc(l.Rules[0].Domains, func(d string) bool { return sameHost(d, name) })
