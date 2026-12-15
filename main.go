@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,18 +35,26 @@ const (
 	bypassTag     = "bypass"
 	localResolver = "local-dns"
 	outboundField = "outbound"
+	ruleSetField  = "rule_set"
+	strategyField = "strategy"
+)
+
+const (
+	privateKeyField   = "PrivateKey"
+	publicKeyField    = "PublicKey"
+	presharedKeyField = "PresharedKey"
 )
 
 // Keys wg-quick writes that wgsplit understands, and the section each belongs
 // to. wireguard-tools matches sections and keys case-insensitively, so the
 // lookup is keyed on the lower-cased spelling.
 var profileKeys = map[string]struct{ canonical, section string }{
-	"privatekey":          {"PrivateKey", "Interface"},
+	"privatekey":          {privateKeyField, "Interface"},
 	"address":             {"Address", "Interface"},
 	"dns":                 {"DNS", "Interface"},
 	"mtu":                 {"MTU", "Interface"},
-	"publickey":           {"PublicKey", "Peer"},
-	"presharedkey":        {"PresharedKey", "Peer"},
+	"publickey":           {publicKeyField, "Peer"},
+	"presharedkey":        {presharedKeyField, "Peer"},
 	"endpoint":            {"Endpoint", "Peer"},
 	"allowedips":          {"AllowedIPs", "Peer"},
 	"persistentkeepalive": {"PersistentKeepalive", "Peer"},
@@ -122,7 +131,7 @@ func parse(path string) (map[string]string, error) {
 		}
 		return nil, err
 	}
-	for _, k := range []string{"Address", "PrivateKey", "PublicKey", "AllowedIPs", "Endpoint", "DNS"} {
+	for _, k := range []string{"Address", privateKeyField, publicKeyField, "AllowedIPs", "Endpoint", "DNS"} {
 		if fields[k] == "" {
 			return nil, fmt.Errorf("%s: missing %s in [%s]", path, k, profileKeys[strings.ToLower(k)].section)
 		}
@@ -142,6 +151,7 @@ func items(value string) []string {
 
 // wg-quick accepts a bare Address; sing-box requires a prefix on every entry.
 func interfaceAddresses(value string) (prefixes []string, hasIPv6 bool, err error) {
+	var hasIPv4 bool
 	for _, entry := range items(value) {
 		p, perr := netip.ParsePrefix(entry)
 		if perr != nil {
@@ -151,7 +161,9 @@ func interfaceAddresses(value string) (prefixes []string, hasIPv6 bool, err erro
 			}
 			p = netip.PrefixFrom(addr, addr.BitLen())
 		}
-		if p.Addr().Is6() && !p.Addr().Is4In6() {
+		if p.Addr().Is4() {
+			hasIPv4 = true
+		} else if !p.Addr().Is4In6() {
 			hasIPv6 = true
 		}
 		prefixes = append(prefixes, p.String())
@@ -159,15 +171,17 @@ func interfaceAddresses(value string) (prefixes []string, hasIPv6 bool, err erro
 	if len(prefixes) == 0 {
 		return nil, false, errors.New("missing Address")
 	}
+	if !hasIPv4 {
+		return nil, false, errors.New("default VPN routing requires an IPv4 Address")
+	}
 	return prefixes, hasIPv6, nil
 }
 
-func peerRoutes(value string) (routes []string, v4Default, v6Default bool, err error) {
-	var v4, v6 []netip.Prefix
+func peerRoutes(value string) (routes []string, v4, v6 []netip.Prefix, err error) {
 	for _, entry := range items(value) {
 		p, perr := netip.ParsePrefix(entry)
 		if perr != nil {
-			return nil, false, false, fmt.Errorf("invalid AllowedIPs %q", entry)
+			return nil, nil, nil, fmt.Errorf("invalid AllowedIPs %q", entry)
 		}
 		routes = append(routes, p.String())
 		if p.Addr().Is4() {
@@ -177,9 +191,9 @@ func peerRoutes(value string) (routes []string, v4Default, v6Default bool, err e
 		}
 	}
 	if len(routes) == 0 {
-		return nil, false, false, errors.New("missing AllowedIPs")
+		return nil, nil, nil, errors.New("missing AllowedIPs")
 	}
-	return routes, coversDefault(v4), coversDefault(v6), nil
+	return routes, v4, v6, nil
 }
 
 // A default route is written either as /0 or as the two halves sing-tun itself
@@ -204,6 +218,20 @@ func coversDefault(prefixes []netip.Prefix) bool {
 }
 
 func config(f map[string]string, listPath string) (object, error) {
+	return buildConfig(f, object{"type": "local", "tag": bypassTag, "format": "source", "path": listPath})
+}
+
+func buildConfig(f map[string]string, bypass object) (object, error) {
+	for _, field := range []string{privateKeyField, publicKeyField, presharedKeyField} {
+		if field == presharedKeyField && f[field] == "" {
+			continue
+		}
+		key, err := base64.StdEncoding.DecodeString(f[field])
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("%s must be a base64-encoded 32-byte WireGuard key", field)
+		}
+	}
+
 	host, portText, err := net.SplitHostPort(f["Endpoint"])
 	if err != nil {
 		return nil, errors.New("invalid Endpoint (expected IP:port)")
@@ -215,21 +243,22 @@ func config(f map[string]string, listPath string) (object, error) {
 	if err != nil || port == 0 {
 		return nil, errors.New("invalid endpoint port")
 	}
+
 	addresses, hasIPv6Address, err := interfaceAddresses(f["Address"])
 	if err != nil {
 		return nil, err
 	}
-	routes, v4Default, v6Default, err := peerRoutes(f["AllowedIPs"])
+	routes, v4Routes, v6Routes, err := peerRoutes(f["AllowedIPs"])
 	if err != nil {
 		return nil, err
 	}
-	if !v4Default {
+	if !coversDefault(v4Routes) {
 		return nil, errors.New("default VPN routing requires an IPv4 full-tunnel peer (AllowedIPs must cover 0.0.0.0/0)")
 	}
-	tunnelsIPv6 := v6Default && hasIPv6Address
+	tunnelsIPv6 := coversDefault(v6Routes) && hasIPv6Address
 
-	peer := object{"address": host, "port": port, "public_key": f["PublicKey"], "allowed_ips": routes}
-	if v := f["PresharedKey"]; v != "" {
+	peer := object{"address": host, "port": port, "public_key": f[publicKeyField], "allowed_ips": routes}
+	if v := f[presharedKeyField]; v != "" {
 		peer["pre_shared_key"] = v
 	}
 	if v := f["PersistentKeepalive"]; v != "" {
@@ -239,7 +268,7 @@ func config(f map[string]string, listPath string) (object, error) {
 		}
 		peer["persistent_keepalive_interval"] = n
 	}
-	endpoint := object{"type": "wireguard", "tag": tunnelTag, "address": addresses, "private_key": f["PrivateKey"], "peers": []object{peer}}
+	endpoint := object{"type": "wireguard", "tag": tunnelTag, "address": addresses, "private_key": f[privateKeyField], "peers": []object{peer}}
 	if v := f["MTU"]; v != "" {
 		n, err := strconv.ParseUint(v, 10, 16)
 		if err != nil {
@@ -251,9 +280,21 @@ func config(f map[string]string, listPath string) (object, error) {
 	var servers []object
 	var tags []string
 	for i, ip := range items(f["DNS"]) {
-		if _, err := netip.ParseAddr(ip); err != nil {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
 			return nil, errors.New("DNS entries must be IP addresses")
 		}
+		if addr.Is4In6() {
+			ip = addr.Unmap().String()
+		} else if i == 0 && addr.Is6() {
+			if !hasIPv6Address {
+				return nil, errors.New("first DNS server requires an IPv6 Address")
+			}
+			if !slices.ContainsFunc(v6Routes, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+				return nil, errors.New("AllowedIPs must cover the first DNS server")
+			}
+		}
+
 		tag := fmt.Sprintf("vpn-dns-%d", i)
 		tags = append(tags, tag)
 		servers = append(servers, object{"type": "udp", "tag": tag, "server": ip, "detour": tunnelTag})
@@ -266,30 +307,37 @@ func config(f map[string]string, listPath string) (object, error) {
 	servers = append(servers, object{"type": "local", "tag": localResolver})
 	dns := object{
 		"servers":         servers,
-		"rules":           []object{{"rule_set": []string{bypassTag}, "server": localResolver}},
 		"final":           tags[0],
 		"reverse_mapping": true,
 	}
-	// An IPv4-only peer drops every IPv6 packet the tun captures. Withholding
-	// AAAA records keeps that traffic sealed inside the tunnel instead of
-	// stalling clients on a route the peer cannot carry.
+	// Withhold AAAA answers for destinations the tunnel cannot reach over IPv6.
 	if !tunnelsIPv6 {
-		dns["strategy"] = "ipv4_only"
+		dns[strategyField] = "ipv4_only"
 	}
 
 	// runArguments registers 172.19.0.2, the peer in this /30, as the system resolver.
 	tun := object{"type": "tun", "tag": "tun-in", "address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"}, "auto_route": true}
+	rules := []object{
+		{"action": "sniff"},
+		{"protocol": "dns", "action": "hijack-dns"},
+	}
 	route := object{
 		"auto_detect_interface":   true,
 		"default_domain_resolver": tags[0],
-		"rule_set":                []object{{"type": "local", "tag": bypassTag, "format": "source", "path": listPath}},
-		"rules": []object{
-			{"action": "sniff"},
-			{"protocol": "dns", "action": "hijack-dns"},
-			{"rule_set": []string{bypassTag}, outboundField: directTag},
-		},
-		"final": tunnelTag,
+		"final":                   tunnelTag,
 	}
+	if bypass != nil {
+		bypassDNS := object{ruleSetField: []string{bypassTag}, "server": localResolver}
+		if !tunnelsIPv6 {
+			// Override ipv4_only so the local resolver can still return AAAA records.
+			bypassDNS[strategyField] = "prefer_ipv4"
+		}
+		dns["rules"] = []object{bypassDNS}
+
+		route[ruleSetField] = []object{bypass}
+		rules = append(rules, object{ruleSetField: []string{bypassTag}, outboundField: directTag})
+	}
+	route["rules"] = rules
 	return object{
 		"dns":       dns,
 		"inbounds":  []object{tun},
@@ -304,6 +352,10 @@ func writeJSON(path string, value any) error { return writeJSONChecked(path, val
 // The value is written to a temporary file and validated before it replaces the
 // destination, so a rejected config cannot destroy a working profile.
 func writeJSONChecked(path string, value any, check func(string) error) error {
+	return publishJSON(path, value, check, os.Rename)
+}
+
+func publishJSON(path string, value any, check func(string) error, publish func(string, string) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".wgsplit-*")
 	if err != nil {
 		return err
@@ -323,7 +375,7 @@ func writeJSONChecked(path string, value any, check func(string) error) error {
 			return err
 		}
 	}
-	return os.Rename(f.Name(), path)
+	return publish(f.Name(), path)
 }
 
 func readList(path string) (bypassList, error) {
