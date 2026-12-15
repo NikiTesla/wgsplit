@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	logRecordPrefix = "wgsplit-log-v1\t"
 	logHistoryLines = 100
 	logPollInterval = 200 * time.Millisecond
 	// Enough already-consumed bytes to tell a regrown file from the one being followed.
@@ -47,10 +46,7 @@ func logsCommand(path string) *cobra.Command {
 			// default handling lets a repeated signal still end the viewer.
 			context.AfterFunc(ctx, stop)
 			err := readLogs(ctx, path, cutoff, shouldFollow, cmd.OutOrStdout(), cmd.ErrOrStderr())
-			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-				return nil
-			}
-			if err != nil {
+			if err != nil && !errors.Is(err, context.Canceled) {
 				return fmt.Errorf("read background log %s: %w", path, err)
 			}
 			return nil
@@ -62,27 +58,9 @@ func logsCommand(path string) *cobra.Command {
 }
 
 func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow bool, out, stderr io.Writer) error {
-	ticker := time.NewTicker(logPollInterval)
-	defer ticker.Stop()
-
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) && !shouldFollow {
-		return errors.New("no background log yet; run wgsplit start")
-	}
-	isMissing := errors.Is(err, os.ErrNotExist)
-	if isMissing {
-		fmt.Fprintf(stderr, "Waiting for background log %s (run wgsplit start)...\n", path)
-		for errors.Is(err, os.ErrNotExist) {
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("wait for log: %w", ctx.Err())
-			case <-ticker.C:
-				file, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-			}
-		}
-	}
+	file, err := openLog(ctx, path, shouldFollow, stderr)
 	if err != nil {
-		return fmt.Errorf("open log: %w", err)
+		return err
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
@@ -93,28 +71,56 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 		return errors.New("expected a regular log file")
 	}
 
-	var offset int64
-	var partial string
-	var consumedTail []byte
-	if !isMissing {
-		offset = info.Size()
-		consumedTail = make([]byte, min(offset, logContinuityBytes))
-		if _, err := file.ReadAt(consumedTail, offset-int64(len(consumedTail))); err != nil {
-			return fmt.Errorf("read log snapshot end: %w", err)
-		}
-		partial, err = readLogHistory(ctx, file, offset, cutoff, out, stderr)
-		if err != nil {
-			return fmt.Errorf("read history: %w", err)
-		}
+	end := info.Size()
+	consumedTail := make([]byte, min(end, logContinuityBytes))
+	if _, err := file.ReadAt(consumedTail, end-int64(len(consumedTail))); err != nil {
+		return fmt.Errorf("read log snapshot end: %w", err)
+	}
+	partial, err := readLogHistory(ctx, file, end, cutoff, out, stderr)
+	if err != nil {
+		return fmt.Errorf("read history: %w", err)
 	}
 	if !shouldFollow {
 		return nil
 	}
+	return followLog(ctx, file, path, info, end, consumedTail, partial, out)
+}
+
+// A follower waits for a log that does not exist yet; a one-shot read does not.
+func openLog(ctx context.Context, path string, shouldWait bool, stderr io.Writer) (*os.File, error) {
+	ticker := time.NewTicker(logPollInterval)
+	defer ticker.Stop()
+	for isFirstTry := true; ; isFirstTry = false {
+		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			return file, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("open log: %w", err)
+		}
+		if !shouldWait {
+			return nil, errors.New("no background log yet; run wgsplit start")
+		}
+		if isFirstTry {
+			fmt.Fprintf(stderr, "Waiting for background log %s (run wgsplit start)...\n", path)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for log: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// followLog streams lines appended after offset. pending holds a line that
+// started before offset, so it is printed once, when it completes.
+func followLog(ctx context.Context, file *os.File, path string, info os.FileInfo, offset int64, consumedTail []byte, pending string, out io.Writer) error {
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return fmt.Errorf("seek to live output: %w", err)
 	}
+	ticker := time.NewTicker(logPollInterval)
+	defer ticker.Stop()
 	reader := bufio.NewReader(file)
-	pending := []byte(partial)
 	for {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("follow log: %w", err)
@@ -126,20 +132,17 @@ func readLogs(ctx context.Context, path string, cutoff time.Time, shouldFollow b
 		offset += int64(len(line))
 		consumedTail = append(consumedTail, line...)
 		consumedTail = consumedTail[max(0, len(consumedTail)-logContinuityBytes):]
+		pending += line
 		if err == nil {
-			if len(pending) > 0 {
-				line = string(append(pending, line...))
-				pending = nil
-			}
-			if _, err := writeLogLine(out, line, time.Time{}); err != nil {
+			if _, err := io.WriteString(out, pending); err != nil {
 				return fmt.Errorf("write live output: %w", err)
 			}
+			pending = ""
 			continue
 		}
 		if !errors.Is(err, io.EOF) {
 			return fmt.Errorf("read live output: %w", err)
 		}
-		pending = append(pending, line...)
 
 		current, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) || (err == nil && (!os.SameFile(info, current) || current.Size() < offset)) {
@@ -193,11 +196,13 @@ func readLogHistory(ctx context.Context, file io.ReaderAt, end int64, cutoff tim
 		if err != nil {
 			return "", fmt.Errorf("scan log history: %w", err)
 		}
-		isUndated, err := writeLogLine(out, line, cutoff)
-		if err != nil {
+		if at := logRecordTime(line); !cutoff.IsZero() && at.Before(cutoff) {
+			hasUndated = hasUndated || (at.IsZero() && strings.TrimSpace(line) != "")
+			continue
+		}
+		if _, err := io.WriteString(out, line); err != nil {
 			return "", fmt.Errorf("write history: %w", err)
 		}
-		hasUndated = hasUndated || isUndated
 	}
 }
 
@@ -226,29 +231,14 @@ func logTailStart(ctx context.Context, file io.ReaderAt, end int64) (int64, erro
 	return 0, nil
 }
 
-func decodeLogLine(line string) (time.Time, string) {
-	record, ok := strings.CutPrefix(line, logRecordPrefix)
-	if !ok {
-		return time.Time{}, line
-	}
-	stamp, payload, ok := strings.Cut(record, "\t")
-	if !ok {
-		return time.Time{}, line
-	}
-	captured, err := time.Parse(time.RFC3339Nano, stamp)
-	if err != nil {
-		return time.Time{}, line
-	}
-	return captured, stamp + " " + payload
+// A captured record is "<UTC RFC3339Nano> <payload>". Output written before
+// capture existed has no such stamp and reads as the zero time.
+func encodeLogRecord(at time.Time, line string) string {
+	return at.UTC().Format(time.RFC3339Nano) + " " + line + "\n"
 }
 
-func writeLogLine(out io.Writer, line string, cutoff time.Time) (isUndated bool, err error) {
-	captured, text := decodeLogLine(line)
-	if !cutoff.IsZero() && captured.Before(cutoff) {
-		return captured.IsZero() && strings.TrimSpace(line) != "", nil
-	}
-	if _, err := io.WriteString(out, text); err != nil {
-		return false, fmt.Errorf("write log line: %w", err)
-	}
-	return false, nil
+func logRecordTime(line string) time.Time {
+	stamp, _, _ := strings.Cut(line, " ")
+	at, _ := time.Parse(time.RFC3339Nano, stamp)
+	return at
 }

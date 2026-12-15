@@ -177,32 +177,19 @@ func TestWildcardRoundTrip(t *testing.T) {
 	}
 }
 
-// A hand-written "*.ch" entry must stay removable by its own spelling even when
-// the "ch" suffix that the wildcard normally stands for is also present.
-func TestRemovePrefersExactWildcardEntry(t *testing.T) {
+// "*.ch" and "ch" name the same suffix, so a hand-written "*.ch" next to "ch"
+// is removed together with it rather than left behind unremovable.
+func TestRemoveWildcardSpellings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "direct-domains.json")
-	if err := writeJSON(path, bypassList{3, []rule{{[]string{"*.ch", "ch"}}}}); err != nil {
+	if err := writeJSON(path, bypassList{3, []rule{{[]string{"*.ch", "ch", "a.example"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range [][]string{{"ch"}, nil} {
-		name := "*.ch"
-		if want == nil {
-			name = "ch"
-		}
-		if err := remove(path, name); err != nil {
-			t.Fatalf("remove %q: %v", name, err)
-		}
-		got, err := readList(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var domains []string
-		if len(got.Rules) > 0 {
-			domains = got.Rules[0].Domains
-		}
-		if !slices.Equal(domains, want) {
-			t.Fatalf("after removing %q: %q, want %q", name, domains, want)
-		}
+	if err := remove(path, "*.ch"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readList(path)
+	if err != nil || len(got.Rules) != 1 || !slices.Equal(got.Rules[0].Domains, []string{"a.example"}) {
+		t.Fatalf("after remove: %+v, %v", got, err)
 	}
 }
 

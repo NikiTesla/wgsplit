@@ -40,7 +40,7 @@ func runBackgroundJob(launcherArgv []string) int {
 
 	code, err := captureBackgroundLogs(launcherArgv, signals, backgroundStopTimeout, os.Stdout, os.Stderr)
 	if err != nil {
-		if err := writeCapturedLine(os.Stdout, err.Error(), false); err != nil {
+		if err := writeCapturedLine(os.Stdout, err.Error()); err != nil {
 			fmt.Fprintln(os.Stderr, "Could not write background capture error:", err)
 		}
 	}
@@ -97,7 +97,8 @@ func captureBackgroundLogs(argv []string, signals <-chan os.Signal, stopTimeout 
 }
 
 func waitForTunnelExit(child *os.Process, childChanged, signals <-chan os.Signal, stopTimeout time.Duration) (syscall.WaitStatus, error) {
-	var stopTimer *time.Timer
+	// Armed by the first stop signal. time.After fires once, so a second
+	// stop signal neither re-arms it nor sends another kill.
 	var forceStop <-chan time.Time
 	for {
 		// This loop alone reaps and signals the child, so no signal can be
@@ -119,14 +120,11 @@ func waitForTunnelExit(child *os.Process, childChanged, signals <-chan os.Signal
 			// SIGCHLD is a wake-up. Check this child's status on the next iteration.
 		case sig := <-signals:
 			_ = child.Signal(sig)
-			if sig != syscall.SIGHUP && stopTimer == nil {
-				stopTimer = time.NewTimer(stopTimeout)
-				defer stopTimer.Stop()
-				forceStop = stopTimer.C
+			if sig != syscall.SIGHUP && forceStop == nil {
+				forceStop = time.After(stopTimeout)
 			}
 		case <-forceStop:
 			_ = child.Kill()
-			forceStop = nil
 		}
 	}
 }
@@ -134,13 +132,10 @@ func waitForTunnelExit(child *os.Process, childChanged, signals <-chan os.Signal
 func captureLogLines(in io.Reader, out, stderr io.Writer) {
 	reader := bufio.NewReader(in)
 	hasWriteError := false
-	shouldPrefixNewline := false
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
-			err := writeCapturedLine(out, strings.TrimSuffix(line, "\n"), shouldPrefixNewline)
-			// An append can fail after writing part of the record.
-			shouldPrefixNewline = err != nil
+			err := writeCapturedLine(out, strings.TrimSuffix(line, "\n"))
 			if err != nil && !hasWriteError {
 				fmt.Fprintln(stderr, "Could not write background log:", err)
 				hasWriteError = true
@@ -155,12 +150,8 @@ func captureLogLines(in io.Reader, out, stderr io.Writer) {
 	}
 }
 
-func writeCapturedLine(out io.Writer, line string, shouldPrefixNewline bool) error {
-	record := logRecordPrefix + time.Now().UTC().Format(time.RFC3339Nano) + "\t" + line + "\n"
-	if shouldPrefixNewline {
-		record = "\n" + record
-	}
-	if _, err := io.WriteString(out, record); err != nil {
+func writeCapturedLine(out io.Writer, line string) error {
+	if _, err := io.WriteString(out, encodeLogRecord(time.Now(), line)); err != nil {
 		return fmt.Errorf("append captured log line: %w", err)
 	}
 	return nil

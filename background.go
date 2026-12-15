@@ -22,7 +22,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const launchctl = "/bin/launchctl"
+const (
+	launchctl      = "/bin/launchctl"
+	startupLogHint = "see wgsplit logs --since 30s"
+)
 
 func jobLabel() string  { return fmt.Sprintf("com.github.nikitesla.wgsplit.%d", os.Getuid()) }
 func jobTarget() string { return "system/" + jobLabel() }
@@ -320,7 +323,7 @@ func (s store) start(cmd *cobra.Command, _ []string) error {
 			return fmt.Errorf("check background startup: %w", err)
 		}
 		if !state.loaded {
-			return errors.New("the background job disappeared during startup; see wgsplit logs --since 30s")
+			return errors.New("the background job disappeared during startup; " + startupLogHint)
 		}
 		if state.running && state.pid != "" {
 			processes, err := singboxProcesses()
@@ -340,12 +343,12 @@ func (s store) start(cmd *cobra.Command, _ []string) error {
 		}
 		if state.exitCode != "" {
 			if err := privileged(nil, launchctl, "bootout", jobTarget()); err != nil {
-				return fmt.Errorf("the background job exited (code %s) and clearing it failed: %w; see wgsplit logs --since 30s", state.exitCode, err)
+				return fmt.Errorf("the background job exited (code %s) and clearing it failed: %w; %s", state.exitCode, err, startupLogHint)
 			}
-			return fmt.Errorf("the background job exited during startup (code %s); see wgsplit logs --since 30s", state.exitCode)
+			return fmt.Errorf("the background job exited during startup (code %s); %s", state.exitCode, startupLogHint)
 		}
 	}
-	return fmt.Errorf("the background job did not reach DNS readiness; see wgsplit logs --since 30s, inspect it with launchctl print %s and unload it with wgsplit stop", jobTarget())
+	return fmt.Errorf("the background job did not reach DNS readiness; %s, inspect it with launchctl print %s and unload it with wgsplit stop", startupLogHint, jobTarget())
 }
 
 func isBackgroundTunnelReady(collectorPID string, processes []process, hasDNSKey func(string) bool) bool {

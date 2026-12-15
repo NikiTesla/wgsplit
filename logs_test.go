@@ -29,9 +29,6 @@ func TestReadLogHistory(t *testing.T) {
 	for i := range 102 {
 		legacy += strconv.Itoa(i) + "\n"
 	}
-	record := func(timestamp time.Time, line string) string {
-		return logRecordPrefix + timestamp.Format(time.RFC3339Nano) + "\t" + line + "\n"
-	}
 	for _, tc := range []struct {
 		name        string
 		input       string
@@ -42,15 +39,15 @@ func TestReadLogHistory(t *testing.T) {
 	}{
 		{name: "empty"},
 		{name: "last complete lines", input: legacy + large + "\npartial", want: strings.TrimPrefix(legacy, "0\n1\n2\n") + large + "\n", wantPartial: "partial"},
-		{name: "legacy", input: "raw\n" + logRecordPrefix + "invalid\n", want: "raw\n" + logRecordPrefix + "invalid\n"},
+		{name: "legacy", input: "raw\nnot-a-time invalid\n", want: "raw\nnot-a-time invalid\n"},
 		{
 			name:        "inclusive cutoff and file order",
-			input:       record(at.Add(time.Second), "later") + "legacy\n" + record(at.Add(-time.Nanosecond), "before") + record(at, "equal") + logRecordPrefix + "invalid\n",
+			input:       encodeLogRecord(at.Add(time.Second), "later") + "legacy\n" + encodeLogRecord(at.Add(-time.Nanosecond), "before") + encodeLogRecord(at, "equal") + "not-a-time invalid\n",
 			cutoff:      at,
 			want:        "2026-11-26T09:31:01Z later\n2026-11-26T09:31:00Z equal\n",
 			wantWarning: true,
 		},
-		{name: "no match", input: record(at, "old") + "\n", cutoff: at.Add(time.Second)},
+		{name: "no match", input: encodeLogRecord(at, "old") + "\n", cutoff: at.Add(time.Second)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, stderr bytes.Buffer
@@ -229,7 +226,7 @@ func TestLogsCommandSignals(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.log")
 	var history strings.Builder
 	for i := range 20000 {
-		fmt.Fprintf(&history, "%s%s\tline %d\n", logRecordPrefix, time.Now().UTC().Format(time.RFC3339Nano), i)
+		history.WriteString(encodeLogRecord(time.Now(), "line "+strconv.Itoa(i)))
 	}
 	if err := os.WriteFile(path, []byte(history.String()), 0600); err != nil {
 		t.Fatal(err)
@@ -278,8 +275,7 @@ func TestLogsCommandSignals(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				_ = viewer.Process.Kill()
-				<-exited
-				t.Fatal("viewer did not exit after the signals")
+				t.Fatalf("viewer did not exit after the signals (killed: %v)", <-exited)
 			}
 		})
 	}

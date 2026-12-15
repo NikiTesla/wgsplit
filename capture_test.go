@@ -42,11 +42,10 @@ func TestCaptureBackgroundLogs(t *testing.T) {
 				if line == "" {
 					continue
 				}
-				at, text := decodeLogLine(line)
-				if at.Before(begin) {
+				if logRecordTime(line).Before(begin) {
 					t.Fatalf("missing or invalid capture timestamp: %q", line)
 				}
-				_, payload, _ := strings.Cut(text, " ")
+				_, payload, _ := strings.Cut(line, " ")
 				decoded.WriteString(payload)
 			}
 			if got := decoded.String(); got != tc.want {
@@ -61,7 +60,7 @@ func TestCaptureBackgroundSignals(t *testing.T) {
 	argv := []string{"/bin/bash", "-c", "trap 'printf \"reloaded\\n\"' HUP; trap '' TERM; printf 'ready\\n'; for ((i=0; i<200; i++)); do /bin/sleep 0.02; done"}
 	var output strings.Builder
 	out := logTestWriter(func(p []byte) (int, error) {
-		_, text := decodeLogLine(string(p))
+		text := string(p)
 		switch {
 		case strings.HasSuffix(text, " ready\n"):
 			signals <- syscall.SIGHUP
@@ -111,9 +110,8 @@ func TestCaptureLogWriteFailure(t *testing.T) {
 	if err != nil || code != 23 || writes != 2 || strings.Count(stderr.String(), "disk full") != 1 {
 		t.Fatalf("write failure: exit %d, error %v, writes %d, stderr %q", code, err, writes, stderr.String())
 	}
-	_, recovered, _ := strings.Cut(output.String(), "\n")
-	if at, text := decodeLogLine(recovered); at.IsZero() || !strings.HasSuffix(text, " two\n") {
-		t.Fatalf("first recovered record could not be decoded: %q", output.String())
+	if !strings.HasSuffix(output.String(), " two\n") {
+		t.Fatalf("capture stopped after the failed write: %q", output.String())
 	}
 }
 

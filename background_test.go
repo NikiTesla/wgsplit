@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -62,14 +63,7 @@ func TestJobArguments(t *testing.T) {
 
 // Exercise the same bash and fd inheritance as launchd without changing host DNS.
 func TestRunWithTemporaryDNS(t *testing.T) {
-	t.Run("direct", func(t *testing.T) { testRunWithTemporaryDNS(t, false) })
-	t.Run("captured", func(t *testing.T) { testRunWithTemporaryDNS(t, true) })
-}
-
-func testRunWithTemporaryDNS(t *testing.T, isCaptured bool) {
-	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("DNS_TEST_DIR", dir)
 	scutil := filepath.Join(dir, "scutil")
 	if err := os.WriteFile(scutil, []byte(`#!/bin/sh
 if [ "$1" = -w ]; then
@@ -133,20 +127,35 @@ esac
 	}
 	args[2] = strings.NewReplacer("/usr/sbin/scutil", scutil, "/sbin/route", route, "/sbin/ifconfig", ifconfig).Replace(args[2])
 	t.Setenv("DNS_TEST_FOREIGN_ROUTE", "")
-	if isCaptured {
-		var out, stderr bytes.Buffer
-		if code, err := captureBackgroundLogs(args, nil, time.Second, &out, &stderr); err != nil || code != 0 {
-			t.Fatalf("capture: exit %d, %v, stdout: %s, stderr: %s", code, err, &out, &stderr)
-		}
-	} else if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
-		t.Fatalf("launch: %v: %s", err, out)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "released")); err != nil {
-		t.Fatal(err)
-	}
-	// The launcher's route check below runs the same way with or without capture.
-	if isCaptured {
-		return
+	for _, launch := range []struct {
+		name string
+		run  func() error
+	}{
+		{"direct", func() error {
+			if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+				return fmt.Errorf("%w: %s", err, out)
+			}
+			return nil
+		}},
+		{"captured", func() error {
+			var out bytes.Buffer
+			code, err := captureBackgroundLogs(args, nil, time.Second, &out, &out)
+			if err == nil && code != 0 {
+				err = fmt.Errorf("exit %d: %s", code, &out)
+			}
+			return err
+		}},
+	} {
+		t.Run(launch.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("DNS_TEST_DIR", state)
+			if err := launch.run(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(state, "released")); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 
 	t.Run("DNS route stays on another VPN", func(t *testing.T) {

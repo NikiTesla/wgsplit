@@ -365,8 +365,10 @@ func openList(path string) (bypassList, error) {
 	return l, err
 }
 
+// Every entry is a domain_suffix, so "*.ch" names the same entry as "ch".
 func sameHost(a, b string) bool {
-	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
+	suffix := func(name string) string { return strings.TrimPrefix(normalizeHost(name), "*.") }
+	return suffix(a) == suffix(b)
 }
 
 var hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -421,11 +423,6 @@ func remove(path, name string) error {
 	}
 	if len(l.Rules) == 0 {
 		return fmt.Errorf("%s has no explicit bypass entry", name)
-	}
-	// add stores "*.ch" as "ch", so fall back to that suffix unless the
-	// wildcard spelling itself was written into the list by hand.
-	if !slices.ContainsFunc(l.Rules[0].Domains, func(d string) bool { return sameHost(d, name) }) {
-		name = strings.TrimPrefix(name, "*.")
 	}
 	before := len(l.Rules[0].Domains)
 	domains := slices.DeleteFunc(l.Rules[0].Domains, func(d string) bool { return sameHost(d, name) })
