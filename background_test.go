@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -13,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJobArguments(t *testing.T) {
@@ -28,7 +32,8 @@ func TestJobArguments(t *testing.T) {
 	}
 	argv := runArguments("/bin/sing-box", profile, addr)
 	const logFile = "/var/log/wgsplit.501.log"
-	decoder := xml.NewDecoder(strings.NewReader(string(jobPlist("test.job", argv, logFile))))
+	plist := string(jobPlist("test.job", append([]string{"/bin/wgsplit", backgroundJobArgument}, argv...), logFile))
+	decoder := xml.NewDecoder(strings.NewReader(plist))
 	var values []string
 	for {
 		token, err := decoder.Token()
@@ -47,16 +52,18 @@ func TestJobArguments(t *testing.T) {
 		}
 	}
 	script := argv[2]
-	want := []string{"test.job", "/bin/bash", "-c", script, "wgsplit", "/bin/sing-box", profile, "172.19.0.1", "172.19.0.2", logFile, logFile}
+	want := []string{"test.job", "/bin/wgsplit", backgroundJobArgument, "/bin/bash", "-c", script, "wgsplit", "/bin/sing-box", profile, "172.19.0.1", "172.19.0.2", logFile, logFile}
 	if !slices.Equal(values, want) {
 		t.Fatalf("unexpected plist strings %q", values)
+	}
+	if !strings.Contains(plist, "<key>ExitTimeOut</key><integer>20</integer>") {
+		t.Fatalf("missing collector shutdown budget in plist: %s", plist)
 	}
 }
 
 // Exercise the same bash and fd inheritance as launchd without changing host DNS.
 func TestRunWithTemporaryDNS(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("DNS_TEST_DIR", dir)
 	scutil := filepath.Join(dir, "scutil")
 	if err := os.WriteFile(scutil, []byte(`#!/bin/sh
 if [ "$1" = -w ]; then
@@ -80,7 +87,7 @@ touch "$DNS_TEST_DIR/released"
 test "$#" = 3 && test "$1" = run && test "$2" = -c && test "$3" = 'a b.json' &&
 test -p /dev/fd/9 && test ! -s "$DNS_TEST_DIR/commands" || exit 1
 touch "$DNS_TEST_DIR/route-ready"
-if [ "$DNS_TEST_FOREIGN_ROUTE" = 1 ]; then exec /bin/sleep 15; fi
+if [ "$DNS_TEST_FOREIGN_ROUTE" = 1 ]; then exec /bin/sleep 600; fi
 for i in {1..30}; do
     grep -Fqx "d.add ServerAddresses * 198.18.0.2" "$DNS_TEST_DIR/commands" 2>/dev/null &&
     grep -Fqx "add State:/Network/Service/wgsplit-$$/DNS temporary" "$DNS_TEST_DIR/commands" 2>/dev/null && exit 0
@@ -120,19 +127,49 @@ esac
 	}
 	args[2] = strings.NewReplacer("/usr/sbin/scutil", scutil, "/sbin/route", route, "/sbin/ifconfig", ifconfig).Replace(args[2])
 	t.Setenv("DNS_TEST_FOREIGN_ROUTE", "")
-	if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
-		t.Fatalf("launch: %v: %s", err, out)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "released")); err != nil {
-		t.Fatal(err)
+	for _, launch := range []struct {
+		name string
+		run  func() error
+	}{
+		{"direct", func() error {
+			if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+				return fmt.Errorf("%w: %s", err, out)
+			}
+			return nil
+		}},
+		{"captured", func() error {
+			var out bytes.Buffer
+			code, err := captureBackgroundLogs(args, nil, time.Second, &out, &out)
+			if err == nil && code != 0 {
+				err = fmt.Errorf("exit %d: %s", code, &out)
+			}
+			return err
+		}},
+	} {
+		t.Run(launch.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("DNS_TEST_DIR", state)
+			if err := launch.run(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(state, "released")); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 
 	t.Run("DNS route stays on another VPN", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("DNS_TEST_DIR", dir)
 		t.Setenv("DNS_TEST_FOREIGN_ROUTE", "1")
-		out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "DNS route to 198.18.0.2 uses utun8") {
+		// The fake tunnel only ends when the launcher gives up on the route, so a
+		// slow machine cannot make it exit cleanly first. The watchdog bounds a hang.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		launch := exec.CommandContext(ctx, args[0], args[1:]...)
+		launch.WaitDelay = time.Second
+		out, err := launch.CombinedOutput()
+		if err == nil || ctx.Err() != nil || !strings.Contains(string(out), "DNS route to 198.18.0.2 uses utun8") {
 			t.Fatalf("expected route failure, got %v: %s", err, out)
 		}
 		commands, err := os.ReadFile(filepath.Join(dir, "commands"))
@@ -234,6 +271,39 @@ func TestTunSubnetOverlap(t *testing.T) {
 			err = validateTunIPv4Prefix(prefix, []net.Addr{network})
 			if (err != nil) != tc.overlaps {
 				t.Fatalf("got %v, want overlap %v", err, tc.overlaps)
+			}
+		})
+	}
+}
+
+func TestBackgroundTunnelReadiness(t *testing.T) {
+	const collectorPID = "41"
+	const tunnelKey = "State:/Network/Service/wgsplit-42/DNS"
+	unrelated := process{pid: "88", parentPID: "87"}
+	tunnel := process{pid: "42", parentPID: collectorPID}
+	for _, tc := range []struct {
+		name      string
+		processes []process
+		hasDNS    bool
+		wantKey   string
+		isReady   bool
+	}{
+		{name: "use the child PID", processes: []process{unrelated, tunnel}, hasDNS: true, wantKey: tunnelKey, isReady: true},
+		{name: "child without its DNS key", processes: []process{unrelated, tunnel}, wantKey: tunnelKey},
+		{name: "unrelated tunnel only", processes: []process{unrelated}, hasDNS: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes []string
+			isReady := isBackgroundTunnelReady(collectorPID, tc.processes, func(key string) bool {
+				probes = append(probes, key)
+				return tc.hasDNS
+			})
+			var wantProbes []string
+			if tc.wantKey != "" {
+				wantProbes = []string{tc.wantKey}
+			}
+			if isReady != tc.isReady || !slices.Equal(probes, wantProbes) {
+				t.Fatalf("ready = %v, probes = %q, want %v and %q", isReady, probes, tc.isReady, wantProbes)
 			}
 		})
 	}

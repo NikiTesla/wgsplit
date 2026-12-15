@@ -50,7 +50,18 @@ wgsplit stop
 
 Import accepts a single-peer profile with an IPv4 default route, a numeric endpoint, and DNS server IP addresses. Keys and section names are matched case-insensitively, and a default route written as `0.0.0.0/1, 128.0.0.0/1` is accepted alongside `0.0.0.0/0`. Only the first `DNS` entry is used, because sing-box does not fail over between DNS servers. Importing a name that already exists fails unless you pass `--force`, so a second `wg0.conf` cannot overwrite the first profile and its private key. The first imported profile becomes the default. Use `wgsplit profile list` to see saved names and `wgsplit profile default NAME` to change the profile for the next start.
 
-Run the CLI as your normal user. Background start and stop use sudo to manage a per-user job in the macOS system launchd domain. You can close the terminal and stop the job from another terminal. The job writes sing-box output to `/var/log/wgsplit.<uid>.log` and does not survive a reboot — run `wgsplit start` again afterwards. To switch a running background job to another profile, stop it, select the default, and start again. For interactive logs, use `wgsplit start --foreground` in the foreground; it holds the terminal until you stop it. `wgsplit start` and `wgsplit start --foreground` both refuse to start a second instance, because every generated profile claims the same tun addresses.
+Run the CLI as your normal user. Background start and stop use sudo to manage a per-user job in the macOS system launchd domain. You can close the terminal and stop the job from another terminal. The job does not survive a reboot — run `wgsplit start` again afterwards. To switch a running background job to another profile, stop it, select the default, and start again. Use `wgsplit start --foreground` to run the tunnel in the current terminal. `wgsplit start` and `wgsplit start --foreground` both refuse to start a second instance, because every generated profile claims the same tun addresses.
+
+Inspect background output from the launcher and sing-box with:
+
+```sh
+wgsplit logs                   # last 100 lines
+wgsplit logs --since 30s        # recent timestamped output
+wgsplit logs -f                # recent lines, then live output
+wgsplit logs -f --since 30s     # combine recent history and live output
+```
+
+Ctrl-C stops the log viewer. The job appends to `/var/log/wgsplit.<uid>.log`, which is still available after a stop or startup failure and can grow across runs. After upgrading, restart the background job to timestamp new output. Older lines remain available through `wgsplit logs`.
 
 Both start modes register the TUN DNS address as a temporary macOS resolver. The registration expires when sing-box exits. Restart a running profile after upgrading wgsplit to activate it.
 
@@ -68,7 +79,7 @@ At startup, wgsplit reads the IPv4 and IPv6 subnets on active macOS Wi-Fi and Et
 
 This applies to existing profiles on the next start. wgsplit writes the LAN rules separately in `~/.sing-box/runtime/lan.json`. Your profile's DNS and explicit routing rules take precedence. Restart wgsplit after switching networks to discover the new subnets.
 
-Profiles under `~/.sing-box/profiles/` contain private keys. The shared bypass list includes each named domain and its subdomains, and bypassed names are resolved outside the tunnel as well as routed outside it. New connections pick up edits automatically. Use `wgsplit bypass list` to see shared entries, even before importing a profile, and `wgsplit profile check` to validate the default profile.
+Profiles under `~/.sing-box/profiles/` contain private keys. The shared bypass list includes each named domain and its subdomains, and bypassed names are resolved outside the tunnel as well as routed outside it. To bypass a whole top-level domain, write it as a wildcard: `wgsplit bypass add '*.ch'` sends every `.ch` name directly and resolves it with the local resolver. A bare `ch` is rejected so a typo cannot bypass a whole domain by accident. `*.example.org` means the same as `example.org`. New connections pick up edits automatically. Use `wgsplit bypass list` to see shared entries, even before importing a profile, and `wgsplit profile check` to validate the default profile.
 
 ## IPv6
 

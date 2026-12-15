@@ -365,8 +365,10 @@ func openList(path string) (bypassList, error) {
 	return l, err
 }
 
+// Every entry is a domain_suffix, so "*.ch" names the same entry as "ch".
 func sameHost(a, b string) bool {
-	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
+	suffix := func(name string) string { return strings.TrimPrefix(normalizeHost(name), "*.") }
+	return suffix(a) == suffix(b)
 }
 
 var hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -376,13 +378,13 @@ func normalizeHost(name string) string {
 }
 
 func hostname(name string) (string, error) {
-	name = normalizeHost(name)
+	name, isWildcard := strings.CutPrefix(normalizeHost(name), "*.")
 	if len(name) > 253 || net.ParseIP(name) != nil {
 		return "", errors.New("expected a hostname")
 	}
 	labels := strings.Split(name, ".")
-	if len(labels) < 2 {
-		return "", errors.New("expected a hostname with a domain part, e.g. myip.com (bypassing a whole top-level domain is not supported)")
+	if len(labels) < 2 && !isWildcard {
+		return "", errors.New("expected a hostname with a domain part, e.g. myip.com; write *.ch to bypass a whole top-level domain")
 	}
 	for _, label := range labels {
 		if !hostLabel.MatchString(label) {
@@ -435,6 +437,9 @@ func remove(path, name string) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == backgroundJobArgument {
+		os.Exit(runBackgroundJob(os.Args[2:]))
+	}
 	if err := rootCommand().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

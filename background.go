@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +22,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const launchctl = "/bin/launchctl"
+const (
+	launchctl      = "/bin/launchctl"
+	startupLogHint = "see wgsplit logs --since 30s"
+)
 
 func jobLabel() string  { return fmt.Sprintf("com.github.nikitesla.wgsplit.%d", os.Getuid()) }
 func jobTarget() string { return "system/" + jobLabel() }
@@ -179,7 +183,8 @@ func jobPlist(label string, argv []string, logFile string) []byte {
 		writeEscaped(&b, logFile)
 		b.WriteString("</string>")
 	}
-	b.WriteString("<key>RunAtLoad</key><true/></dict></plist>")
+	// Give the collector time to terminate its child and drain the pipe.
+	fmt.Fprintf(&b, "<key>ExitTimeOut</key><integer>%d</integer><key>RunAtLoad</key><true/></dict></plist>", backgroundExitTimeout/time.Second)
 	return b.Bytes()
 }
 
@@ -272,16 +277,24 @@ func (s store) start(cmd *cobra.Command, _ []string) error {
 	if err := singboxCheck(binary, path, cmd.ErrOrStderr()); err != nil {
 		return fmt.Errorf("%s is not a valid sing-box profile: %w", path, err)
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate wgsplit executable: %w", err)
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve profile path: %w", err)
+	}
 	state, err := jobState()
 	if err != nil {
-		return err
+		return fmt.Errorf("check for an existing background job: %w", err)
 	}
 	if state.running {
 		return errors.New("the background job is already running; use wgsplit status or wgsplit stop")
 	}
 	running, err := singboxProcesses()
 	if err != nil {
-		return err
+		return fmt.Errorf("check for an existing tunnel: %w", err)
 	}
 	if len(running) > 0 {
 		return fmt.Errorf("sing-box is already running (PID %s); stop it before starting the background job", running[0].pid)
@@ -299,42 +312,52 @@ func (s store) start(cmd *cobra.Command, _ []string) error {
 			return fmt.Errorf("clear the stale background job: %w", err)
 		}
 	}
-	if err := privileged(jobPlist(jobLabel(), argv, logPath()), "/bin/sh", "-c", bootstrapScript); err != nil {
+	jobArgv := append([]string{executable, backgroundJobArgument}, argv...)
+	if err := privileged(jobPlist(jobLabel(), jobArgv, logPath()), "/bin/sh", "-c", bootstrapScript); err != nil {
 		return fmt.Errorf("start %s: %w", s.current, err)
 	}
 	for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); {
 		time.Sleep(100 * time.Millisecond)
 		state, err := jobState()
 		if err != nil {
-			return err
+			return fmt.Errorf("check background startup: %w", err)
 		}
 		if !state.loaded {
-			return fmt.Errorf("the background job disappeared during startup; see %s", logPath())
+			return errors.New("the background job disappeared during startup; " + startupLogHint)
 		}
 		if state.running && state.pid != "" {
 			processes, err := singboxProcesses()
 			if err != nil {
-				return err
+				return fmt.Errorf("find the background tunnel: %w", err)
 			}
-			if !slices.ContainsFunc(processes, func(p process) bool { return p.pid == state.pid }) {
-				continue
-			}
-			if err := exec.Command("/usr/sbin/scutil", "-w", "State:/Network/Service/wgsplit-"+state.pid+"/DNS", "-t", "1").Run(); err != nil {
+			if !isBackgroundTunnelReady(state.pid, processes, func(key string) bool {
+				return exec.Command("/usr/sbin/scutil", "-w", key, "-t", "1").Run() == nil
+			}) {
 				continue
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "Started %s in the background. Logs: %s\n", s.current, logPath())
+			fmt.Fprintln(out, "Watch live output with wgsplit logs -f.")
 			fmt.Fprintln(out, "The job does not survive a reboot; run wgsplit start again afterwards.")
 			return nil
 		}
 		if state.exitCode != "" {
 			if err := privileged(nil, launchctl, "bootout", jobTarget()); err != nil {
-				return fmt.Errorf("the background job exited (code %s) and clearing it failed: %w", state.exitCode, err)
+				return fmt.Errorf("the background job exited (code %s) and clearing it failed: %w; %s", state.exitCode, err, startupLogHint)
 			}
-			return fmt.Errorf("the background job exited during startup (code %s); see %s", state.exitCode, logPath())
+			return fmt.Errorf("the background job exited during startup (code %s); %s", state.exitCode, startupLogHint)
 		}
 	}
-	return fmt.Errorf("the background job did not reach DNS readiness; see %s, inspect it with launchctl print %s and unload it with wgsplit stop", logPath(), jobTarget())
+	return fmt.Errorf("the background job did not reach DNS readiness; %s, inspect it with launchctl print %s and unload it with wgsplit stop", startupLogHint, jobTarget())
+}
+
+func isBackgroundTunnelReady(collectorPID string, processes []process, hasDNSKey func(string) bool) bool {
+	for _, tunnel := range processes {
+		if tunnel.parentPID == collectorPID {
+			return hasDNSKey("State:/Network/Service/wgsplit-" + tunnel.pid + "/DNS")
+		}
+	}
+	return false
 }
 
 // stop touches no file under ~/.sing-box, so it deliberately takes no lock: it

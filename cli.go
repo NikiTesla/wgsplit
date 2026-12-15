@@ -124,7 +124,7 @@ func rootCommand() *cobra.Command {
 		return command("check", "Validate the default profile configuration", cobra.NoArgs, store.checkProfile)
 	}
 	makeAdd := func() *cobra.Command {
-		return lockedCommand("add HOSTNAME", "Bypass the VPN for a hostname and its subdomains", cobra.ExactArgs(1), editHosts(add))
+		return lockedCommand("add HOSTNAME", "Bypass the VPN for a hostname and its subdomains (*.ch for a whole top-level domain)", cobra.ExactArgs(1), editHosts(add))
 	}
 	makeRemove := func() *cobra.Command {
 		return lockedCommand("remove HOSTNAME", "Remove an explicit bypass entry", cobra.ExactArgs(1), editHosts(remove))
@@ -144,7 +144,7 @@ func rootCommand() *cobra.Command {
 		return s.start(cmd, args)
 	})
 	start.Flags().Bool("foreground", false, "run in the foreground until Ctrl-C")
-	root.AddCommand(profile, bypass, start,
+	root.AddCommand(profile, bypass, start, logsCommand(logPath()),
 		&cobra.Command{Use: "setup", Short: "Install sing-box with Go if needed", Args: cobra.NoArgs, RunE: setup},
 		readCommand("status", "Show the background job and any running sing-box instances", store.status),
 		&cobra.Command{Use: "stop", Short: "Stop your wgsplit background job", Args: cobra.NoArgs, RunE: stop})
