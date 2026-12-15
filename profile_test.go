@@ -4,9 +4,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -24,12 +26,12 @@ func writeConf(t *testing.T, body string) string {
 
 func fullProfile() map[string]string {
 	return map[string]string{
-		"Address":    "10.8.0.2/32",
-		"PrivateKey": samplePrivateKey,
-		"PublicKey":  samplePrivateKey,
-		"AllowedIPs": "0.0.0.0/0",
-		"Endpoint":   "1.2.3.4:51820",
-		"DNS":        "10.8.0.1",
+		"Address":       "10.8.0.2/32",
+		privateKeyField: samplePrivateKey,
+		publicKeyField:  samplePrivateKey,
+		"AllowedIPs":    "0.0.0.0/0",
+		"Endpoint":      "1.2.3.4:51820",
+		"DNS":           "10.8.0.1",
 	}
 }
 
@@ -51,12 +53,12 @@ func TestParseProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]string{
-		"Address":    "10.8.0.2/32,fd00::2/128",
-		"AllowedIPs": "0.0.0.0/0,::/0",
-		"DNS":        "10.8.0.1, 10.8.0.2,",
-		"MTU":        "1420",
-		"PrivateKey": samplePrivateKey,
-		"Endpoint":   "1.2.3.4:51820",
+		"Address":       "10.8.0.2/32,fd00::2/128",
+		"AllowedIPs":    "0.0.0.0/0,::/0",
+		"DNS":           "10.8.0.1, 10.8.0.2,",
+		"MTU":           "1420",
+		privateKeyField: samplePrivateKey,
+		"Endpoint":      "1.2.3.4:51820",
 	} {
 		if fields[key] != want {
 			t.Errorf("%s = %q, want %q", key, fields[key], want)
@@ -106,10 +108,10 @@ func TestConfigRoutingInvariants(t *testing.T) {
 	}
 	rules := route["rules"].([]object)
 	last := rules[len(rules)-1]
-	if last["outbound"] != directTag {
-		t.Errorf("bypass rule outbound = %v, want %q", last["outbound"], directTag)
+	if last[outboundField] != directTag {
+		t.Errorf("bypass rule outbound = %v, want %q", last[outboundField], directTag)
 	}
-	if got := last["rule_set"].([]string); len(got) != 1 || got[0] != bypassTag {
+	if got := last[ruleSetField].([]string); len(got) != 1 || got[0] != bypassTag {
 		t.Errorf("bypass rule set = %v", got)
 	}
 	dns := cfg["dns"].(object)
@@ -127,15 +129,17 @@ func TestConfigRoutingInvariants(t *testing.T) {
 	}
 }
 
-// An IPv4-only peer cannot carry the IPv6 the tun captures, so AAAA records
-// must be withheld rather than handed to clients as a dead path.
 func TestConfigIPv6Strategy(t *testing.T) {
 	cfg, err := config(fullProfile(), "/tmp/bypass.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg["dns"].(object)["strategy"]; got != "ipv4_only" {
+	dns := cfg["dns"].(object)
+	if got := dns[strategyField]; got != "ipv4_only" {
 		t.Errorf("IPv4-only profile strategy = %v, want ipv4_only", got)
+	}
+	if got := dns["rules"].([]object)[0][strategyField]; got != "prefer_ipv4" {
+		t.Errorf("bypass strategy = %v, want prefer_ipv4", got)
 	}
 
 	dual := fullProfile()
@@ -145,8 +149,12 @@ func TestConfigIPv6Strategy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, set := cfg["dns"].(object)["strategy"]; set {
+	dns = cfg["dns"].(object)
+	if _, set := dns[strategyField]; set {
 		t.Error("dual-stack profile should not restrict DNS to IPv4")
+	}
+	if _, set := dns["rules"].([]object)[0][strategyField]; set {
+		t.Error("dual-stack bypass should keep the default address preference")
 	}
 }
 
@@ -240,7 +248,7 @@ func dualStackProfile() map[string]string {
 	f["AllowedIPs"] = "0.0.0.0/0,::/0"
 	f["MTU"] = "1420"
 	f["PersistentKeepalive"] = "25"
-	f["PresharedKey"] = samplePrivateKey
+	f[presharedKeyField] = samplePrivateKey
 	return f
 }
 
@@ -266,6 +274,153 @@ func TestCoversDefaultIgnoresUnmaskedAddress(t *testing.T) {
 		}
 		if !tc.full && err == nil {
 			t.Errorf("AllowedIPs %q accepted as a full tunnel", tc.allowed)
+		}
+	}
+}
+
+const phoneConf = "[Interface]\nPrivateKey = " + samplePrivateKey + "\nAddress = 10.8.0.2/32\nDNS = 10.8.0.1\n" +
+	"[Peer]\nPublicKey = " + samplePrivateKey + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n"
+
+func TestExportIOSRejectsInvalidProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"short private key", "PrivateKey = " + samplePrivateKey, "PrivateKey = AQ==", privateKeyField},
+		{"short public key", "PublicKey = " + samplePrivateKey, "PublicKey = AQ==", publicKeyField},
+		{"short preshared key", "[Peer]", "[Peer]\nPresharedKey = AQ==", presharedKeyField},
+		{"bad base64", "PrivateKey = " + samplePrivateKey, "PrivateKey = invalid!", privateKeyField},
+		{"no IPv4 address", "10.8.0.2/32", "fd00::2/128", "IPv4"},
+		{"unreachable primary DNS", "10.8.0.1", "fd00::1, 10.8.0.1", "DNS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := writeConf(t, strings.Replace(phoneConf, tc.from, tc.to, 1))
+			path := filepath.Join(home, tc.name+".json")
+			cmd := rootCommand()
+			cmd.SetArgs([]string{"profile", "export-ios", input, path})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("expected error mentioning %s, got %v", tc.want, err)
+			} else if strings.Contains(err.Error(), "AQ==") || strings.Contains(err.Error(), "invalid!") || strings.Contains(err.Error(), samplePrivateKey) {
+				t.Error("error contains a key")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected no export, got %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigPrimaryDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name, address, allowed, dns, wantServer string
+	}{
+		{"no IPv6 address", "10.8.0.2", "0.0.0.0/0,::/0", "fd00::1", ""},
+		{"no matching IPv6 route", "10.8.0.2,fd00::2", "0.0.0.0/0,fd01::/64", "fd00::1", ""},
+		{"specific IPv6 route", "10.8.0.2,fd00::2", "0.0.0.0/0,fd00::1/128", "fd00::1", "fd00::1"},
+		{"dual stack", "10.8.0.2,fd00::2", "0.0.0.0/0,::/0", "fd00::1", "fd00::1"},
+		{"unused secondary", "10.8.0.2", "0.0.0.0/0", "10.8.0.1,fd00::1", "10.8.0.1"},
+		{"mapped IPv4", "10.8.0.2", "0.0.0.0/0", "::ffff:10.8.0.1", "10.8.0.1"},
+	} {
+		f := fullProfile()
+		f["Address"], f["AllowedIPs"], f["DNS"] = tc.address, tc.allowed, tc.dns
+		cfg, err := config(f, "/tmp/bypass.json")
+		if tc.wantServer == "" {
+			if err == nil || !strings.Contains(err.Error(), "DNS") {
+				t.Errorf("%s: expected DNS error, got %v", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := cfg["dns"].(object)["servers"].([]object)[0]["server"]; got != tc.wantServer {
+			t.Errorf("%s: got %v, want %s", tc.name, got, tc.wantServer)
+		}
+	}
+}
+
+func TestExportIOS(t *testing.T) {
+	if _, err := exec.LookPath("sing-box"); err != nil {
+		t.Skip("sing-box unavailable")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	input := writeConf(t, phoneConf)
+	run := func(args ...string) error {
+		cmd := rootCommand()
+		cmd.SetArgs(args)
+		return cmd.Execute()
+	}
+	for _, name := range []string{"empty", "bypass"} {
+		if name == "bypass" {
+			if err := run("bypass", "add", "example.org"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(home, name+".json")
+		if err := run("profile", "export-ios", input, path); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("expected private export", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), home) {
+			t.Fatal("export contains a local path")
+		}
+
+		var cfg struct {
+			Route struct {
+				Final                 string
+				DefaultDomainResolver string   `json:"default_domain_resolver"`
+				RuleSet               []object `json:"rule_set"`
+				Rules                 []object
+			}
+			DNS struct {
+				Final, Strategy string
+				Servers, Rules  []object
+			}
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		const primary = "vpn-dns-0"
+		if cfg.Route.Final != tunnelTag || cfg.Route.DefaultDomainResolver != primary || cfg.DNS.Final != primary {
+			t.Fatalf("unexpected defaults: %+v", cfg)
+		}
+		if cfg.DNS.Strategy != "ipv4_only" {
+			t.Fatalf("unexpected tunnel DNS strategy: %q", cfg.DNS.Strategy)
+		}
+		wantServers := []object{
+			{"type": "udp", "tag": primary, "server": "10.8.0.1", "detour": tunnelTag},
+			{"type": "local", "tag": localResolver},
+		}
+		if !reflect.DeepEqual(cfg.DNS.Servers, wantServers) {
+			t.Fatalf("unexpected DNS servers: %+v", cfg.DNS.Servers)
+		}
+
+		wantRoutes := []object{{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}}
+		var wantSets, wantDNSRules []object
+		if name == "bypass" {
+			wantSets = []object{{
+				"type": "inline", "tag": bypassTag,
+				"rules": []any{object{"domain_suffix": []any{"example.org"}}},
+			}}
+			wantRoutes = append(wantRoutes, object{ruleSetField: []any{bypassTag}, outboundField: directTag})
+			wantDNSRules = []object{{ruleSetField: []any{bypassTag}, "server": localResolver, strategyField: "prefer_ipv4"}}
+		}
+		if !reflect.DeepEqual(cfg.Route.RuleSet, wantSets) ||
+			!reflect.DeepEqual(cfg.Route.Rules, wantRoutes) ||
+			!reflect.DeepEqual(cfg.DNS.Rules, wantDNSRules) {
+			t.Fatalf("unexpected %s routing: %+v", name, cfg)
+		}
+
+		if err := run("profile", "export-ios", input, path); err == nil {
+			t.Fatal("overwrote export")
 		}
 	}
 }

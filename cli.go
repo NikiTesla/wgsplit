@@ -130,6 +130,7 @@ func rootCommand() *cobra.Command {
 		return lockedCommand("remove HOSTNAME", "Remove an explicit bypass entry", cobra.ExactArgs(1), editHosts(remove))
 	}
 	profile := &cobra.Command{Use: "profile", Short: "Manage saved WireGuard profiles"}
+	profile.AddCommand(lockedCommand("export-ios PHONE.conf OUTPUT.json", "Create a standalone iPhone profile with the current bypass list", cobra.ExactArgs(2), store.exportIOS))
 	profile.AddCommand(makeImport(), makeDefault(), makeCheck(), command("list", "List profiles and mark the default", cobra.NoArgs, store.list))
 	bypass := &cobra.Command{Use: "bypass", Short: "Manage hostnames that bypass the VPN for every profile"}
 	bypass.AddCommand(makeAdd(), makeRemove(), lockedCommand("list", "List bypass hostnames", cobra.NoArgs, store.listBypass))
@@ -456,6 +457,35 @@ func refuseSecondInstance() error {
 		return fmt.Errorf("sing-box is already running (PID %s); stop it before starting another instance", running[0].pid)
 	}
 	return nil
+}
+
+func (s store) exportIOS(cmd *cobra.Command, args []string) error {
+	fields, err := parse(args[0])
+	if err != nil {
+		return err
+	}
+	list, err := openList(s.domains)
+	if err != nil {
+		return err
+	}
+
+	var bypass object
+	if len(list.Rules) > 0 {
+		bypass = object{"type": "inline", "tag": bypassTag, "rules": list.Rules}
+	}
+	cfg, err := buildConfig(fields, bypass)
+	if err != nil {
+		return err
+	}
+
+	binary, err := singboxPath()
+	if err != nil {
+		return err
+	}
+	// Link the validated file exclusively so an export cannot replace another profile.
+	return publishJSON(args[1], cfg, func(tmp string) error {
+		return singboxCheck(binary, tmp, cmd.ErrOrStderr())
+	}, os.Link)
 }
 
 func (s store) importProfile(cmd *cobra.Command, args []string) error {

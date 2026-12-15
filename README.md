@@ -46,9 +46,25 @@ wgsplit bypass remove example.org
 wgsplit stop
 ```
 
+## Export for iPhone
+
+Use the phone's own standard WireGuard configuration. From the checkout, replace the example paths with your input and a new output file:
+
+```sh
+go run . profile export-ios ~/Downloads/phone.conf ~/Downloads/phone.json
+```
+
+The export uses the same WireGuard requirements as import and runs `sing-box check`. It embeds the current bypass list for both DNS and routing. Everything else uses WireGuard. The Mac's selected profile and LAN routes are left alone.
+
+The JSON contains the private key. Transfer it privately (for example via AirDrop), import it as a local profile in sing-box on iPhone, disconnect AmneziaVPN and connect with sing-box. After bypass edits, export to a new filename and import again. Existing files are never overwritten.
+
 ## Managing profiles and bypass hosts
 
-Import accepts a single-peer profile with an IPv4 default route, a numeric endpoint, and DNS server IP addresses. Keys and section names are matched case-insensitively, and a default route written as `0.0.0.0/1, 128.0.0.0/1` is accepted alongside `0.0.0.0/0`. Only the first `DNS` entry is used, because sing-box does not fail over between DNS servers. Importing a name that already exists fails unless you pass `--force`, so a second `wg0.conf` cannot overwrite the first profile and its private key. The first imported profile becomes the default. Use `wgsplit profile list` to see saved names and `wgsplit profile default NAME` to change the profile for the next start.
+Import and iPhone export require a single peer, an IPv4 interface address, an IPv4 default route, a numeric endpoint, and DNS server IP addresses. Each WireGuard key must decode from Base64 to 32 bytes. Field and section names are matched case-insensitively, and a default route written as `0.0.0.0/1, 128.0.0.0/1` is accepted alongside `0.0.0.0/0`.
+
+Only the first `DNS` entry is used. If it is IPv6, the interface needs an IPv6 address and `AllowedIPs` must cover that server. For an IPv4-only tunnel, put an IPv4 DNS server first.
+
+Importing a name that already exists fails unless you pass `--force`, so a second `wg0.conf` cannot overwrite the first profile and its private key. The first imported profile becomes the default. Use `wgsplit profile list` to see saved names and `wgsplit profile default NAME` to change the profile for the next start.
 
 Run the CLI as your normal user. Background start and stop use sudo to manage a per-user job in the macOS system launchd domain. You can close the terminal and stop the job from another terminal. The job does not survive a reboot — run `wgsplit start` again afterwards. To switch a running background job to another profile, stop it, select the default, and start again. Use `wgsplit start --foreground` to run the tunnel in the current terminal. `wgsplit start` and `wgsplit start --foreground` both refuse to start a second instance, because every generated profile claims the same tun addresses.
 
@@ -83,7 +99,9 @@ Profiles under `~/.sing-box/profiles/` contain private keys. The shared bypass l
 
 ## IPv6
 
-sing-box captures the host's IPv6 traffic whenever the tun interface has an IPv6 address, which wgsplit always assigns. For a profile whose peer has no IPv6 route, that traffic cannot be carried and is dropped, so wgsplit sets the DNS strategy to `ipv4_only` for such profiles. Clients then never receive AAAA records and never attempt the dead path for those lookups. Explicit bypasses, including directly connected LAN subnets, can still carry IPv6. IPv6-only destinations routed through WireGuard are unreachable while an IPv4-only profile is up. A profile carrying both `::/0` in `AllowedIPs` and an IPv6 `Address` tunnels IPv6 normally and gets no DNS restriction.
+With an IPv4-only WireGuard tunnel, wgsplit suppresses IPv6 DNS answers (AAAA records) for tunneled destinations. Bypassed domains use the local resolver and can still receive IPv6 answers. This applies to newly imported Mac profiles and new iPhone exports. Existing profiles keep their saved DNS settings.
+
+When the interface has an IPv6 `Address` and `AllowedIPs` includes an IPv6 default route (for example, `::/0`), wgsplit leaves the DNS strategy unchanged.
 
 ## Security
 
