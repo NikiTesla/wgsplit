@@ -43,6 +43,8 @@ const (
 	privateKeyField   = "PrivateKey"
 	publicKeyField    = "PublicKey"
 	presharedKeyField = "PresharedKey"
+	mtuField          = "MTU"
+	endpointMTUField  = "mtu"
 )
 
 // Keys wg-quick writes that wgsplit understands, and the section each belongs
@@ -52,7 +54,7 @@ var profileKeys = map[string]struct{ canonical, section string }{
 	"privatekey":          {privateKeyField, "Interface"},
 	"address":             {"Address", "Interface"},
 	"dns":                 {"DNS", "Interface"},
-	"mtu":                 {"MTU", "Interface"},
+	"mtu":                 {mtuField, "Interface"},
 	"publickey":           {publicKeyField, "Peer"},
 	"presharedkey":        {presharedKeyField, "Peer"},
 	"endpoint":            {"Endpoint", "Peer"},
@@ -269,12 +271,12 @@ func buildConfig(f map[string]string, bypass object) (object, error) {
 		peer["persistent_keepalive_interval"] = n
 	}
 	endpoint := object{"type": "wireguard", "tag": tunnelTag, "address": addresses, "private_key": f[privateKeyField], "peers": []object{peer}}
-	if v := f["MTU"]; v != "" {
+	if v := f[mtuField]; v != "" {
 		n, err := strconv.ParseUint(v, 10, 16)
 		if err != nil {
 			return nil, errors.New("invalid MTU")
 		}
-		endpoint["mtu"] = n
+		endpoint[endpointMTUField] = n
 	}
 
 	var servers []object

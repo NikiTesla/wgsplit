@@ -56,7 +56,7 @@ func TestParseProfile(t *testing.T) {
 		"Address":       "10.8.0.2/32,fd00::2/128",
 		"AllowedIPs":    "0.0.0.0/0,::/0",
 		"DNS":           "10.8.0.1, 10.8.0.2,",
-		"MTU":           "1420",
+		mtuField:        "1420",
 		privateKeyField: samplePrivateKey,
 		"Endpoint":      "1.2.3.4:51820",
 	} {
@@ -203,7 +203,7 @@ func TestConfigRejections(t *testing.T) {
 		{"zero port", "Endpoint", "1.2.3.4:0"},
 		{"non-ip dns", "DNS", "dns.example.com"},
 		{"bad address", "Address", "not-an-address"},
-		{"bad mtu", "MTU", "banana"},
+		{"bad mtu", mtuField, "banana"},
 		{"bad keepalive", "PersistentKeepalive", "banana"},
 	} {
 		f := fullProfile()
@@ -246,7 +246,7 @@ func dualStackProfile() map[string]string {
 	f := fullProfile()
 	f["Address"] = "10.8.0.2/32,fd00::2/128"
 	f["AllowedIPs"] = "0.0.0.0/0,::/0"
-	f["MTU"] = "1420"
+	f[mtuField] = "1420"
 	f["PersistentKeepalive"] = "25"
 	f[presharedKeyField] = samplePrivateKey
 	return f
@@ -289,6 +289,7 @@ func TestExportIOSRejectsInvalidProfile(t *testing.T) {
 		{"short public key", "PublicKey = " + samplePrivateKey, "PublicKey = AQ==", publicKeyField},
 		{"short preshared key", "[Peer]", "[Peer]\nPresharedKey = AQ==", presharedKeyField},
 		{"bad base64", "PrivateKey = " + samplePrivateKey, "PrivateKey = invalid!", privateKeyField},
+		{"bad MTU", "[Peer]", "MTU = invalid\n[Peer]", "invalid MTU"},
 		{"no IPv4 address", "10.8.0.2/32", "fd00::2/128", "IPv4"},
 		{"unreachable primary DNS", "10.8.0.1", "fd00::1, 10.8.0.1", "DNS"},
 	} {
@@ -336,6 +337,68 @@ func TestConfigPrimaryDNS(t *testing.T) {
 		if got := cfg["dns"].(object)["servers"].([]object)[0]["server"]; got != tc.wantServer {
 			t.Errorf("%s: got %v, want %s", tc.name, got, tc.wantServer)
 		}
+	}
+}
+
+func TestMacProfileMTU(t *testing.T) {
+	for _, tc := range []struct {
+		mtu  string
+		want any
+	}{
+		{"", nil},
+		{"0", uint64(0)},
+		{"1420", uint64(1420)},
+	} {
+		fields := fullProfile()
+		if tc.mtu != "" {
+			fields[mtuField] = tc.mtu
+		}
+		cfg, err := config(fields, "/tmp/bypass.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg["endpoints"].([]object)[0][endpointMTUField]; got != tc.want {
+			t.Errorf("MTU %q: got %v, want %v", tc.mtu, got, tc.want)
+		}
+	}
+}
+
+func TestExportIOSMTU(t *testing.T) {
+	if _, err := exec.LookPath("sing-box"); err != nil {
+		t.Skip("sing-box unavailable")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, tc := range []struct {
+		name, mtuLine string
+		wantMTU       int
+	}{
+		{"omitted", "", 1280},
+		{"zero", "MTU = 0\n", 1280},
+		{"padded zero", "MTU = 000\n", 1280},
+		{"explicit", "MTU = 1420\n", 1420},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := writeConf(t, strings.Replace(phoneConf, "[Peer]", tc.mtuLine+"[Peer]", 1))
+			path := filepath.Join(home, tc.name+".json")
+			cmd := rootCommand()
+			cmd.SetArgs([]string{"profile", "export-ios", input, path})
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg struct{ Endpoints []struct{ MTU int } }
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Endpoints) != 1 || cfg.Endpoints[0].MTU != tc.wantMTU {
+				t.Errorf("endpoints = %+v, want one with MTU %d", cfg.Endpoints, tc.wantMTU)
+			}
+		})
 	}
 }
 

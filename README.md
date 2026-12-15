@@ -56,6 +56,8 @@ go run . profile export-ios ~/Downloads/phone.conf ~/Downloads/phone.json
 
 The export uses the same WireGuard requirements as import and runs `sing-box check`. It embeds the current bypass list for both DNS and routing. Everything else uses WireGuard. The Mac's selected profile and LAN routes are left alone.
 
+If `[Interface]` omits `MTU` or sets it to `0`, `export-ios` uses a WireGuard MTU of 1280 bytes, matching WireGuard for iOS. This can prevent sites from stalling on cellular networks. The export preserves an explicit nonzero MTU. This default applies only to iPhone exports.
+
 The JSON contains the private key. Transfer it privately (for example via AirDrop), import it as a local profile in sing-box on iPhone, disconnect AmneziaVPN and connect with sing-box. After bypass edits, export to a new filename and import again. Existing files are never overwritten.
 
 ## Managing profiles and bypass hosts

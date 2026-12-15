@@ -464,6 +464,11 @@ func (s store) exportIOS(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Match WireGuard for iOS when the interface MTU is omitted or zero.
+	if strings.TrimLeft(fields[mtuField], "0") == "" {
+		fields[mtuField] = "1280"
+	}
+
 	list, err := openList(s.domains)
 	if err != nil {
 		return err
