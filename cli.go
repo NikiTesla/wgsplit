@@ -17,10 +17,16 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/NikiTesla/wgsplit/internal/jsonfile"
+	"github.com/NikiTesla/wgsplit/profile"
 	"github.com/spf13/cobra"
 )
 
-type store struct{ dir, profiles, domains, selection, current string }
+type store struct {
+	dir, profiles, selection, current string
+	bypass                            profile.BypassFile
+}
+
 type handler func(store, *cobra.Command, []string) error
 
 // openStore resolves the single on-disk layout every command shares.
@@ -33,7 +39,7 @@ func openStore() (store, error) {
 	return store{
 		dir:       dir,
 		profiles:  filepath.Join(dir, "profiles"),
-		domains:   filepath.Join(dir, "direct-domains.json"),
+		bypass:    profile.BypassFile(filepath.Join(dir, "direct-domains.json")),
 		selection: filepath.Join(dir, "default.json"),
 	}, nil
 }
@@ -124,14 +130,14 @@ func rootCommand() *cobra.Command {
 		return command("check", "Validate the default profile configuration", cobra.NoArgs, store.checkProfile)
 	}
 	makeAdd := func() *cobra.Command {
-		return lockedCommand("add HOSTNAME", "Bypass the VPN for a hostname and its subdomains (*.ch for a whole top-level domain)", cobra.ExactArgs(1), editHosts(add))
+		return lockedCommand("add HOSTNAME", "Bypass the VPN for a hostname and its subdomains (*.ch for a whole top-level domain)", cobra.ExactArgs(1), editHosts(profile.BypassFile.Add))
 	}
 	makeRemove := func() *cobra.Command {
-		return lockedCommand("remove HOSTNAME", "Remove an explicit bypass entry", cobra.ExactArgs(1), editHosts(remove))
+		return lockedCommand("remove HOSTNAME", "Remove an explicit bypass entry", cobra.ExactArgs(1), editHosts(profile.BypassFile.Remove))
 	}
-	profile := &cobra.Command{Use: "profile", Short: "Manage saved WireGuard profiles"}
-	profile.AddCommand(lockedCommand("export-ios PHONE.conf OUTPUT.json", "Create a standalone iPhone profile with the current bypass list", cobra.ExactArgs(2), store.exportIOS))
-	profile.AddCommand(makeImport(), makeDefault(), makeCheck(), command("list", "List profiles and mark the default", cobra.NoArgs, store.list))
+	profileCmd := &cobra.Command{Use: "profile", Short: "Manage saved WireGuard profiles"}
+	profileCmd.AddCommand(lockedCommand("export-ios PHONE.conf OUTPUT.json", "Create a standalone iPhone profile with the current bypass list", cobra.ExactArgs(2), store.exportIOS))
+	profileCmd.AddCommand(makeImport(), makeDefault(), makeCheck(), command("list", "List profiles and mark the default", cobra.NoArgs, store.list))
 	bypass := &cobra.Command{Use: "bypass", Short: "Manage hostnames that bypass the VPN for every profile"}
 	bypass.AddCommand(makeAdd(), makeRemove(), lockedCommand("list", "List bypass hostnames", cobra.NoArgs, store.listBypass))
 	start := command("start", "Start the default profile", cobra.NoArgs, func(s store, cmd *cobra.Command, args []string) error {
@@ -145,7 +151,7 @@ func rootCommand() *cobra.Command {
 		return s.start(cmd, args)
 	})
 	start.Flags().Bool("foreground", false, "run in the foreground until Ctrl-C")
-	root.AddCommand(profile, bypass, start, logsCommand(logPath()),
+	root.AddCommand(profileCmd, bypass, start, logsCommand(logPath()),
 		&cobra.Command{Use: "setup", Short: "Install sing-box with Go if needed", Args: cobra.NoArgs, RunE: setup},
 		readCommand("status", "Show the background job and any running sing-box instances", store.status),
 		&cobra.Command{Use: "stop", Short: "Stop your wgsplit background job", Args: cobra.NoArgs, RunE: stop})
@@ -231,14 +237,12 @@ func (s store) list(cmd *cobra.Command, _ []string) error {
 }
 
 func (s store) listBypass(cmd *cobra.Command, _ []string) error {
-	list, err := openList(s.domains)
+	hosts, err := s.bypass.Domains()
 	if err != nil {
 		return err
 	}
-	for _, rule := range list.Rules {
-		for _, host := range rule.Domains {
-			fmt.Fprintln(cmd.OutOrStdout(), host)
-		}
+	for _, host := range hosts {
+		fmt.Fprintln(cmd.OutOrStdout(), host)
 	}
 	return nil
 }
@@ -248,7 +252,7 @@ func (s store) show(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	rules, err := openList(s.domains)
+	hosts, err := s.bypass.Domains()
 	if err != nil {
 		return err
 	}
@@ -265,10 +269,6 @@ func (s store) show(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(out, "  %s%s  %s\n", name, mark, filepath.Join(s.profiles, name+".json"))
 	}
 	fmt.Fprintln(out, "VPN bypass hostnames (including subdomains)")
-	var hosts []string
-	for _, rule := range rules.Rules {
-		hosts = append(hosts, rule.Domains...)
-	}
 	if len(hosts) == 0 {
 		fmt.Fprintln(out, "  (none)")
 	}
@@ -292,7 +292,7 @@ func (s store) selectDefault(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	previous := s.current
-	if err := writeJSON(s.selection, name); err != nil {
+	if err := jsonfile.Write(s.selection, name); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, name)
@@ -302,9 +302,9 @@ func (s store) selectDefault(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func editHosts(edit func(string, string) error) handler {
+func editHosts(edit func(profile.BypassFile, string) error) handler {
 	return func(s store, cmd *cobra.Command, args []string) error {
-		if err := edit(s.domains, args[0]); err != nil {
+		if err := edit(s.bypass, args[0]); err != nil {
 			return err
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), "Bypass list saved. Running profiles using this list reload it automatically for new connections.")
@@ -459,26 +459,31 @@ func refuseSecondInstance() error {
 	return nil
 }
 
+func parseFile(path string) (*profile.WireGuard, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	wg, err := profile.Parse(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return wg, nil
+}
+
 func (s store) exportIOS(cmd *cobra.Command, args []string) error {
-	fields, err := parse(args[0])
+	wg, err := parseFile(args[0])
 	if err != nil {
 		return err
 	}
-	// Match WireGuard for iOS when the interface MTU is omitted or zero.
-	if strings.TrimLeft(fields[mtuField], "0") == "" {
-		fields[mtuField] = "1280"
-	}
-
-	list, err := openList(s.domains)
+	hosts, err := s.bypass.Domains()
 	if err != nil {
 		return err
 	}
 
-	var bypass object
-	if len(list.Rules) > 0 {
-		bypass = object{"type": "inline", "tag": bypassTag, "rules": list.Rules}
-	}
-	cfg, err := buildConfig(fields, bypass)
+	cfg, err := wg.IOSConfig(hosts)
 	if err != nil {
 		return err
 	}
@@ -488,7 +493,7 @@ func (s store) exportIOS(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// Link the validated file exclusively so an export cannot replace another profile.
-	return publishJSON(args[1], cfg, func(tmp string) error {
+	return jsonfile.Publish(args[1], cfg, func(tmp string) error {
 		return singboxCheck(binary, tmp, cmd.ErrOrStderr())
 	}, os.Link)
 }
@@ -514,22 +519,20 @@ func (s store) importProfile(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	fields, err := parse(args[0])
+
+	wg, err := parseFile(args[0])
 	if err != nil {
 		return err
 	}
-	cfg, err := config(fields, s.domains)
+	cfg, err := wg.MacConfig(s.bypass)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(s.domains); errors.Is(err, fs.ErrNotExist) {
-		if err := writeJSON(s.domains, bypassList{listVersion, []rule{}}); err != nil {
-			return err
-		}
-	} else if err != nil {
+
+	if err := s.bypass.Ensure(); err != nil {
 		return err
 	}
-	err = writeJSONChecked(path, cfg, func(tmp string) error {
+	err = jsonfile.WriteChecked(path, cfg, func(tmp string) error {
 		return singboxCheck(binary, tmp, cmd.ErrOrStderr())
 	})
 	if err != nil {
@@ -537,11 +540,11 @@ func (s store) importProfile(cmd *cobra.Command, args []string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "Imported %q to %s\n", name, path)
-	if servers := items(fields["DNS"]); len(servers) > 1 {
+	if servers := wg.DNS(); len(servers) > 1 {
 		fmt.Fprintf(out, "Only the first DNS server (%s) is used; sing-box does not fail over between servers.\n", servers[0])
 	}
 	if s.current == "" {
-		if err := writeJSON(s.selection, name); err != nil {
+		if err := jsonfile.Write(s.selection, name); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "It is now the default profile.")
