@@ -103,6 +103,8 @@ Profiles under `~/.sing-box/profiles/` contain private keys. The shared bypass l
 
 With an IPv4-only WireGuard tunnel, wgsplit suppresses IPv6 DNS answers (AAAA records) for tunneled destinations. Bypassed domains use the local resolver and can still receive IPv6 answers. This applies to newly imported Mac profiles and new iPhone exports. Existing profiles keep their saved DNS settings.
 
+For Mac profiles and iPhone exports with bypass rules, the local resolver rule runs first. On an IPv4-only tunnel, other AAAA queries receive an empty successful response. HTTPS records still pass through and can contain `ipv6hint` values.
+
 When the interface has an IPv6 `Address` and `AllowedIPs` includes an IPv6 default route (for example, `::/0`), wgsplit leaves the DNS strategy unchanged.
 
 ## Security

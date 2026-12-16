@@ -39,6 +39,8 @@ const (
 	outboundField        = "outbound"
 	ruleSetField         = "rule_set"
 	strategyField        = "strategy"
+	queryTypeField       = "query_type"
+	rcodeField           = "rcode"
 )
 
 // wg-quick accepts a bare Address; sing-box requires a prefix on every entry.
@@ -232,8 +234,15 @@ func buildConfig(fields map[string]string, bypass object) (object, error) {
 		finalField:        tags[0],
 		"reverse_mapping": true,
 	}
-	// Withhold AAAA answers for destinations the tunnel cannot reach over IPv6.
-	if !tunnelsIPv6 {
+	if bypass != nil {
+		dnsRules := []object{{ruleSetField: []string{bypassTag}, serverField: localResolver}}
+		if !tunnelsIPv6 {
+			// Let bypassed names resolve both families before answering other AAAA queries locally.
+			dns[strategyField] = "prefer_ipv4"
+			dnsRules = append(dnsRules, object{queryTypeField: "AAAA", actionField: "predefined", rcodeField: "NOERROR"})
+		}
+		dns[rulesField] = dnsRules
+	} else if !tunnelsIPv6 {
 		dns[strategyField] = "ipv4_only"
 	}
 
@@ -254,13 +263,6 @@ func buildConfig(fields map[string]string, bypass object) (object, error) {
 		finalField:              tunnelTag,
 	}
 	if bypass != nil {
-		bypassDNS := object{ruleSetField: []string{bypassTag}, serverField: localResolver}
-		if !tunnelsIPv6 {
-			// Override ipv4_only so the local resolver can still return AAAA records.
-			bypassDNS[strategyField] = "prefer_ipv4"
-		}
-		dns[rulesField] = []object{bypassDNS}
-
 		route[ruleSetField] = []object{bypass}
 		rules = append(rules, object{ruleSetField: []string{bypassTag}, outboundField: directTag})
 	}

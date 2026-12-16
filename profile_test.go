@@ -21,7 +21,8 @@ const (
 	bypassTag         = "bypass"
 	localResolver     = "local-dns"
 	ruleSetField      = "rule_set"
-	strategyField     = "strategy"
+	actionField       = "action"
+	serverField       = "server"
 )
 
 const samplePrivateKey = "aGVsbG93b3JsZGhlbGxvd29ybGRoZWxsb3dvcmxkMTI="
@@ -160,18 +161,22 @@ func TestExportIOS(t *testing.T) {
 		if cfg.Route.Final != tunnelTag || cfg.Route.DefaultDomainResolver != primary || cfg.DNS.Final != primary {
 			t.Fatalf("unexpected defaults: %+v", cfg)
 		}
-		if cfg.DNS.Strategy != "ipv4_only" {
+		wantStrategy := "ipv4_only"
+		if name == "bypass" {
+			wantStrategy = "prefer_ipv4"
+		}
+		if cfg.DNS.Strategy != wantStrategy {
 			t.Fatalf("unexpected tunnel DNS strategy: %q", cfg.DNS.Strategy)
 		}
 		wantServers := []object{
-			{"type": "udp", "tag": primary, "server": "10.8.0.1", "detour": tunnelTag},
+			{"type": "udp", "tag": primary, serverField: "10.8.0.1", "detour": tunnelTag},
 			{"type": "local", "tag": localResolver},
 		}
 		if !reflect.DeepEqual(cfg.DNS.Servers, wantServers) {
 			t.Fatalf("unexpected DNS servers: %+v", cfg.DNS.Servers)
 		}
 
-		wantRoutes := []object{{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}}
+		wantRoutes := []object{{actionField: "sniff"}, {"protocol": "dns", actionField: "hijack-dns"}}
 		var wantSets, wantDNSRules []object
 		if name == "bypass" {
 			wantSets = []object{{
@@ -179,7 +184,10 @@ func TestExportIOS(t *testing.T) {
 				"rules": []any{object{"domain_suffix": []any{"example.org"}}},
 			}}
 			wantRoutes = append(wantRoutes, object{ruleSetField: []any{bypassTag}, outboundField: directTag})
-			wantDNSRules = []object{{ruleSetField: []any{bypassTag}, "server": localResolver, strategyField: "prefer_ipv4"}}
+			wantDNSRules = []object{
+				{ruleSetField: []any{bypassTag}, serverField: localResolver},
+				{"query_type": "AAAA", actionField: "predefined", "rcode": "NOERROR"},
+			}
 		}
 		if !reflect.DeepEqual(cfg.Route.RuleSet, wantSets) ||
 			!reflect.DeepEqual(cfg.Route.Rules, wantRoutes) ||

@@ -3,6 +3,7 @@ package profile
 import (
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -117,31 +118,63 @@ func TestConfigRoutingInvariants(t *testing.T) {
 }
 
 func TestConfigIPv6Strategy(t *testing.T) {
-	cfg, err := fullProfile().MacConfig("/tmp/bypass.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dns := cfg[dnsConfigField].(object)
-	if got := dns[strategyField]; got != "ipv4_only" {
-		t.Errorf("IPv4-only profile strategy = %v, want ipv4_only", got)
-	}
-	if got := dns[rulesField].([]object)[0][strategyField]; got != "prefer_ipv4" {
-		t.Errorf("bypass strategy = %v, want prefer_ipv4", got)
-	}
+	bypassDNS := object{ruleSetField: []string{bypassTag}, serverField: localResolver}
+	noAAAA := object{queryTypeField: "AAAA", actionField: "predefined", rcodeField: "NOERROR"}
+	partial := fullProfile()
+	partial.fields[addressField] += ",fd00::2/128"
+	partial.fields[allowedIPsField] += ",fd00::/64"
 
-	dual := fullProfile()
-	dual.fields[addressField] = "10.8.0.2/32,fd00::2/128"
-	dual.fields[allowedIPsField] = "0.0.0.0/0,::/0"
-	cfg, err = dual.MacConfig("/tmp/bypass.json")
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name     string
+		wg       *WireGuard
+		strategy any
+		rules    []object
+	}{
+		{"IPv4 only", fullProfile(), "prefer_ipv4", []object{bypassDNS, noAAAA}},
+		{"partial IPv6", partial, "prefer_ipv4", []object{bypassDNS, noAAAA}},
+		{"dual stack", dualStackProfile(), nil, []object{bypassDNS}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mac, err := tc.wg.MacConfig("/tmp/bypass.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ios, err := tc.wg.IOSConfig([]string{"example.org"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, cfg := range map[string]object{"mac": mac, "ios": ios} {
+				dns := cfg[dnsConfigField].(object)
+				if got := dns[strategyField]; got != tc.strategy {
+					t.Errorf("%s strategy = %v, want %v", name, got, tc.strategy)
+				}
+				if got := dns[rulesField]; !reflect.DeepEqual(got, tc.rules) {
+					t.Errorf("%s DNS rules = %v, want %v", name, got, tc.rules)
+				}
+			}
+		})
 	}
-	dns = cfg[dnsConfigField].(object)
-	if _, set := dns[strategyField]; set {
-		t.Error("dual-stack profile should not restrict DNS to IPv4")
-	}
-	if _, set := dns[rulesField].([]object)[0][strategyField]; set {
-		t.Error("dual-stack bypass should keep the default address preference")
+}
+
+func TestIOSDNSWithoutBypass(t *testing.T) {
+	for _, tc := range []struct {
+		wg       *WireGuard
+		strategy any
+	}{
+		{fullProfile(), "ipv4_only"},
+		{dualStackProfile(), nil},
+	} {
+		cfg, err := tc.wg.IOSConfig(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dns := cfg[dnsConfigField].(object)
+		if _, ok := dns[rulesField]; ok {
+			t.Error("unexpected DNS rules without bypass")
+		}
+		if got := dns[strategyField]; got != tc.strategy {
+			t.Errorf("strategy = %v, want %v", got, tc.strategy)
+		}
 	}
 }
 
