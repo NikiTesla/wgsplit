@@ -109,6 +109,40 @@ When the interface has an IPv6 `Address` and `AllowedIPs` includes an IPv6 defau
 
 Generated profiles and the bypass list live under `~/.sing-box/`, which is writable by your user, and `wgsplit start` runs sing-box as root with that config. Any process running as you can therefore change what the root sing-box reads. Treat `~/.sing-box/` as trusted: it offers no protection against local code already running under your account.
 
+## Go package
+
+The [profile package](profile) also works on Linux. It uses the Go standard library and runs no external commands. The CLI and tunnel launcher remain macOS-only.
+
+```go
+import (
+    "encoding/json"
+    "io"
+
+    "github.com/NikiTesla/wgsplit/profile"
+)
+
+func exportIOS(conf io.Reader, bypass profile.BypassFile) ([]byte, error) {
+    wg, err := profile.Parse(conf)
+    if err != nil {
+        return nil, err
+    }
+    domains, err := bypass.Domains()
+    if err != nil {
+        return nil, err
+    }
+
+    cfg, err := wg.IOSConfig(domains)
+    if err != nil {
+        return nil, err
+    }
+    return json.MarshalIndent(cfg, "", "  ")
+}
+```
+
+Use `profile.BypassFile("direct-domains.json")` with `Add`, `Remove` and `Domains`. Create the parent directory first and serialize edits. A missing file means an empty list. Each iOS export embeds a snapshot. Use `wg.MacConfig(bypass)` for a profile that references the local file.
+
+The JSON contains the WireGuard private key. Keep it private and run `sing-box check -c FILE` before distributing it. Avoid logging input, output or raw errors from untrusted files.
+
 ## License
 
 wgsplit is distributed under the [MIT license](LICENSE).

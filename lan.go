@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+
+	"github.com/NikiTesla/wgsplit/internal/jsonfile"
 )
 
 var ethernetInterface = regexp.MustCompile("^en[0-9]+$")
@@ -111,7 +113,7 @@ func (r *lanRoutes) save(binary, profile string) (string, error) {
 		return "", fmt.Errorf("create LAN config directory: %w", err)
 	}
 	cfg := object{"route": object{"rules": r.Rules}, "outbounds": r.Outbounds}
-	if err := writeJSONChecked(path, cfg, func(tmp string) error {
+	if err := jsonfile.WriteChecked(path, cfg, func(tmp string) error {
 		if output, err := exec.Command(binary, "check", "-c", profile, "-c", tmp).CombinedOutput(); err != nil {
 			return fmt.Errorf("validate profile with LAN routes: %w: %s", err, output)
 		}

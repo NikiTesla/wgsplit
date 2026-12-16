@@ -3,6 +3,15 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  profile-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./profile ./internal/jsonfile
+      - run: GOARCH=arm64 CGO_ENABLED=0 go build ./profile
   check:
     runs-on: macos-latest
     steps:
